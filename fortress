@@ -9,10 +9,6 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 #  Auto-Healing | Function-Based | Hardware-Aware (AMD/NVMe)
 #  Comprehensive OPSEC | Micro-Sandboxing | Physical Security
 # =====================================================================
-#  -- في حال تجميد -- sudo chattr -i /etc/resolv.conf && echo "nameserver 9.9.9.9" | sudo tee /etc/resolv.conf -- يجب فك التجمد باستخدام هذا الامر لغودة الانترنت.
-# -- لاعادة تفعيل --  sudo chattr -i /etc/resolv.conf && echo "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf && sudo chattr +i /etc/resolv.conf -- سيعود الادجارد هو المسيطر.
-# -- من داخل مستخدم التطوير ...  systemctl --user restart docker
-
 # --- Core Configuration ---
 export FORTRESS_VERSION="45.0"
 export FORCE_MODE="${FORCE_MODE:-true}" 
