@@ -1,8 +1,3 @@
-Disclaimer
-⚠️ This protocol enforces strict kernel, firewall, USB port, and network policies tailored for single-user Fedora workstations. Review the modules and test in a non-production environment or ensure BTRFS snapshots are active before running.
-EOF
-
-cat << 'EOF' > ~/fortress-github/LICENSE
 MIT License
 
 Copyright (c) 2026 Fedora Fortress Contributors
@@ -24,4 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-EOF
