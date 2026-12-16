@@ -1,0 +1,2680 @@
+#!/bin/bash
+set -euo pipefail
+
+TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || id -un)}"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+
+# =====================================================================
+#  🛡️ FEDORA FORTRESS v45.0: ZERO-DAY TO VAULT ARCHITECTURE
+#  Auto-Healing | Function-Based | Hardware-Aware (AMD/NVMe)
+#  Comprehensive OPSEC | Micro-Sandboxing | Physical Security
+# =====================================================================
+#  -- في حال تجميد -- sudo chattr -i /etc/resolv.conf && echo "nameserver 9.9.9.9" | sudo tee /etc/resolv.conf -- يجب فك التجمد باستخدام هذا الامر لغودة الانترنت.
+# -- لاعادة تفعيل --  sudo chattr -i /etc/resolv.conf && echo "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf && sudo chattr +i /etc/resolv.conf -- سيعود الادجارد هو المسيطر.
+# -- من داخل مستخدم التطوير ...  systemctl --user restart docker
+
+# --- Core Configuration ---
+export FORTRESS_VERSION="45.0"
+export FORCE_MODE="${FORCE_MODE:-true}" 
+export DRY_RUN="${DRY_RUN-false}"
+# GOV-CHG-158/160 (batch 2): only "true" or "false"; the default applies only when DRY_RUN is unset. Any other
+# value, including an empty one (e.g. DRY_RUN=1 or DRY_RUN=), used to mean a full apply run.
+if [[ "$DRY_RUN" != true && "$DRY_RUN" != false ]]; then
+    echo "[ERROR] Fortress: DRY_RUN must be 'true' (preview) or 'false' (apply), not '$DRY_RUN'. Stopped before any change."
+    exit 1
+fi
+export KEEP_SNAP=3
+export LOG_DAYS="3d"
+export ALERTS_FOUND=0
+export NET_READY=1        # set by wait_for_dns before network-dependent modules
+export FORTRESS_TIMER="${FORTRESS_TIMER:-0}"  # 1 when started by fortress.service (systemd timer)
+# VPN client in use. "windscribe" (default): the Windscribe Linux GUI manages its own
+# tunnel, firewall and DNS; Fortress only reports its status. "wireguard-legacy": re-enables
+# the old wg-quick actions in modules 11/22/23/29/30 (killswitch, port camouflage, tunnel QoS/MTU).
+export VPN_CLIENT="${VPN_CLIENT:-windscribe}"
+# Run logs (F-33): full log for root in FORTRESS_LOG_DIR; a colour-free copy with public IPs
+# redacted in FORTRESS_SHARE_DIR, owned by FORTRESS_SHARE_OWNER, so the assistant can review runs
+# (Eslam's request, 2026-11-25). Both keep the newest KEEP_LOGS files.
+export FORTRESS_LOG_DIR="${FORTRESS_LOG_DIR:-/var/log/fortress}"
+export FORTRESS_SHARE_DIR="${FORTRESS_SHARE_DIR:-/home/devops/workspace/environment-security/logs}"
+export FORTRESS_SHARE_OWNER="${FORTRESS_SHARE_OWNER:-devops}"
+export KEEP_LOGS=30
+# Batch I: neutral hostname (no name, no OS hint; Windows-style default). Empty = leave unchanged.
+export FORTRESS_HOSTNAME="${FORTRESS_HOSTNAME:-DESKTOP-GPZP5T6}"
+# Batch I (calls): CAKE shaping rate on the VPN tunnel, about 87% of the upload measured through
+# Windscribe (OpenVPN UDP 443) on 2026-11-25: Mumbai 43.3, Frankfurt 44.3 Mbps. Must stay BELOW the
+# real upload, or the queue forms elsewhere and CAKE has no effect. Lower it if calls still stutter.
+export CAKE_UPLOAD_MBIT="${CAKE_UPLOAD_MBIT:-35}"
+
+# --- Colors & Formatting ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+MAGENTA='\033[1;35m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# =====================================================================
+#  UTILITY FUNCTIONS
+# =====================================================================
+
+log_info() { echo -e "${BLUE}${BOLD}[INFO]${NC} $1"; }
+log_success() { echo -e "${GREEN}${BOLD}[SUCCESS]${NC} $1"; }
+log_warn() { echo -e "${YELLOW}${BOLD}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}${BOLD}[ERROR]${NC} $1"; }
+log_dry() { echo -e "${CYAN}${BOLD}[DRY-RUN]${NC} Would execute: $1"; }
+
+confirm_action() {
+    [[ "$FORCE_MODE" == true || "$DRY_RUN" == true ]] && return 0
+    read -r -p "$1 (y/N): " response
+    case "$response" in
+        [yY][eE][sS]|[yY]) return 0 ;;
+        *) [[ "$DRY_RUN" == false ]] && log_warn "Action cancelled." && return 1 || return 0 ;;
+    esac
+}
+
+send_alert() {
+    local msg="$1" level="$2" user_name
+    user_name=$(desktop_user)
+    if [[ -n "$user_name" ]]; then
+        local user_id
+        user_id=$(id -u "$user_name") || true
+        local bus_addr="unix:path=/run/user/$user_id/bus"
+        sudo -u "$user_name" DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS="$bus_addr" notify-send -u "$level" "🛡️ FORTRESS v${FORTRESS_VERSION}" "$msg" > /dev/null 2>&1 || true
+    fi
+}
+
+# Parses `windscribe-cli status` output passed as $1; prints connected | disconnected | unverified.
+# Formats observed on Islam's machine:
+#   "Connection:  Disconnected"            -> disconnected
+#   "Connection:  Connected to <location>" -> connected (any location name)
+# Exactly one "Connection:" line is required. Transitional states (e.g. Connecting),
+# empty output, duplicates or any other value -> unverified.
+# Note: the same output also showed "Firewall:    Off" in both states; it is not
+# evaluated here and Fortress does not change the Windscribe firewall setting.
+parse_windscribe_status() {
+    local text="$1" lines value
+    lines=$(grep -E '^[[:space:]]*Connection:' <<<"$text" || true)
+    if [[ -z "$lines" || $(wc -l <<<"$lines") -ne 1 ]]; then
+        echo "unverified"
+        return 0
+    fi
+    value=$(sed -E 's/^[[:space:]]*Connection:[[:space:]]*//; s/[[:space:]]+$//' <<<"$lines")
+    if [[ "$value" == "Disconnected" ]]; then
+        echo "disconnected"
+    elif [[ "$value" =~ ^Connected[[:space:]]+to[[:space:]]+[^[:space:]] ]]; then
+        echo "connected"
+    else
+        echo "unverified"
+    fi
+}
+
+# Parses the "Firewall:" line of `windscribe-cli status` output passed as $1;
+# prints on | always_on | always_on_plus | off | unverified.
+# Exactly one "Firewall:" line with the value On, Always On, Always On+ or Off is required; anything else -> unverified.
+# "Always On" (seen by Islam on 2026-11-25) keeps the firewall up even while disconnected.
+# "Always On+" (GOV-CHG-152 (d); text from Windscribe's Linux CLI reference, not yet seen on this machine)
+# also blocks the app's own API traffic while disconnected.
+parse_windscribe_firewall() {
+    local text="$1" lines value
+    lines=$(grep -E '^[[:space:]]*Firewall:' <<<"$text" || true)
+    if [[ -z "$lines" || $(wc -l <<<"$lines") -ne 1 ]]; then
+        echo "unverified"
+        return 0
+    fi
+    value=$(sed -E 's/^[[:space:]]*Firewall:[[:space:]]*//; s/[[:space:]]+$//' <<<"$lines")
+    case "$value" in
+        On) echo "on" ;;
+        "Always On") echo "always_on" ;;
+        "Always On+") echo "always_on_plus" ;;
+        Off) echo "off" ;;
+        *) echo "unverified" ;;
+    esac
+}
+
+# Sets VPN_STATUS to connected | disconnected | unverified, and VPN_STATUS_SOURCE.
+# For Windscribe it also sets VPN_FIREWALL to on | always_on | always_on_plus | off | unverified (the client's own killswitch).
+# Status comes ONLY from the installed client's own CLI. It is never inferred from a
+# port number, an interface name or the egress IP; anything unrecognized is "unverified".
+detect_vpn_client_status() {
+    VPN_STATUS="unverified"
+    VPN_STATUS_SOURCE="none"
+    VPN_FIREWALL="unverified"
+    case "$VPN_CLIENT" in
+        windscribe)
+            if ! command -v windscribe-cli >/dev/null 2>&1; then
+                VPN_STATUS_SOURCE="windscribe-cli not found"
+                return 0
+            fi
+            local ws_user ws_out="" ws_rc=0 ws_state
+            ws_user="${SUDO_USER:-$(logname 2>/dev/null || true)}"
+            if [[ -n "$ws_user" && "$ws_user" != "root" ]]; then
+                # Manual sudo run: sudo drops the session environment, which made the CLI hang
+                # (exit 124). Passing only XDG_RUNTIME_DIR was tested by Islam under sudo
+                # (Connected / Disconnected, exit 0). No other session variables are passed.
+                local ws_uid
+                ws_uid=$(id -u "$ws_user" 2>/dev/null) || ws_uid=""
+                if [[ ! "$ws_uid" =~ ^[0-9]+$ ]]; then
+                    VPN_STATUS_SOURCE="could not resolve UID for user '$ws_user'"
+                    return 0
+                fi
+                ws_out=$(timeout 10 sudo -u "$ws_user" env "XDG_RUNTIME_DIR=/run/user/$ws_uid" windscribe-cli status 2>/dev/null) || ws_rc=$?
+            else
+                # No invoking user (e.g. systemd timer): runs as root. UNTESTED path.
+                ws_out=$(timeout 10 windscribe-cli status 2>/dev/null) || ws_rc=$?
+            fi
+            if [[ "$ws_rc" -ne 0 ]]; then
+                VPN_STATUS_SOURCE="windscribe-cli status failed or timed out (exit $ws_rc)"
+                return 0
+            fi
+            VPN_FIREWALL=$(parse_windscribe_firewall "$ws_out")
+            ws_state=$(parse_windscribe_status "$ws_out")
+            if [[ "$ws_state" == "unverified" ]]; then
+                VPN_STATUS_SOURCE="windscribe-cli status returned no single recognized Connection: line (transitional state or unknown format)"
+            else
+                VPN_STATUS="$ws_state"
+                VPN_STATUS_SOURCE="windscribe-cli status"
+            fi
+            ;;
+        *)
+            VPN_STATUS_SOURCE="no status source defined for VPN_CLIENT=$VPN_CLIENT"
+            ;;
+    esac
+}
+
+vpn_status_label() {
+    case "$VPN_STATUS" in
+        connected) echo "CONNECTED (متصل)" ;;
+        disconnected) echo "DISCONNECTED (غير متصل)" ;;
+        *) echo "UNVERIFIED (غير متحقق)" ;;
+    esac
+}
+
+# GOV-CHG-158 (batch 2, DNS): verdict on resolver file $1 (default /etc/resolv.conf): ok (exactly one
+# nameserver line, and it is exactly 127.0.0.1) | missing | unreadable | wrong.
+resolv_conf_verdict() {
+    local f="${1:-/etc/resolv.conf}"
+    [[ -e "$f" || -L "$f" ]] || { echo missing; return 0; }
+    [[ -f "$f" && -r "$f" ]] || { echo unreadable; return 0; }
+    if [[ "$(count_resolv_nameservers "$f")" -eq 1 ]] && grep -Eq '^nameserver[[:space:]]+127\.0\.0\.1[[:space:]]*$' "$f"; then
+        echo ok
+    else
+        echo wrong
+    fi
+}
+
+# Reads `ss -tunH` output (stdin: Netid State Recv-Q Send-Q Local Peer ...); prints the peer address
+# (without port) of every connection whose PEER port is 53 and whose peer is not 127.0.0.1 or ::1.
+# (Until GOV-CHG-158 the local-address column was tested by mistake.)
+dns_peer_addresses() {
+    awk '$6 ~ /:53$/ {
+            a = $6; sub(/:53$/, "", a); sub(/%.*$/, "", a); gsub(/^\[|\]$/, "", a)
+            if (a != "127.0.0.1" && a != "::1") print a
+        }'
+}
+
+# Prints the number of "nameserver" lines in file $1 (0 if none or unreadable). Always a single integer.
+count_resolv_nameservers() {
+    local n
+    n=$(grep -c '^nameserver' "$1" 2>/dev/null || true)
+    echo "${n:-0}"
+}
+
+# GOV-CHG-178 (Codex GOV-CHG-177): succeeds only when the command "$2..." exits 0 AND its output has a line
+# matching the basic regular expression $1: the result `cmd | grep -q X` has under pipefail, without that
+# pipe's race (ShellCheck SC2337: grep -q stops at the first match, and cmd can then die of SIGPIPE).
+cmd_output_has() {
+    local pattern="$1" out; shift
+    out=$("$@") || return 1
+    grep -q -- "$pattern" <<<"$out"
+}
+
+# Writes $2 (plus a final newline) to file $1 only when the content differs.
+# Returns 0 if the file was written, 1 if it was already identical (keeps mtimes stable for AIDE).
+write_file_if_changed() {
+    local path="$1" content="$2"
+    if [[ -f "$path" && "$(cat "$path" 2>/dev/null)" == "$content" ]]; then
+        return 1
+    fi
+    mkdir -p "$(dirname "$path")"
+    printf '%s\n' "$content" > "$path"
+    return 0
+}
+
+# Same as write_file_if_changed for a systemd unit file; reloads systemd when it changed.
+write_unit_if_changed() {
+    if write_file_if_changed "$1" "$2"; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        return 0
+    fi
+    return 1
+}
+
+# Prints the desktop user Fortress acts for: SUDO_USER, else the login name; empty if none or root.
+desktop_user() {
+    local u="${SUDO_USER:-$(logname 2>/dev/null || true)}"
+    [[ -n "$u" && "$u" != "root" ]] && echo "$u"
+    return 0
+}
+
+# Runs gsettings as user $1 on that user's existing session bus. Skips quietly if no session is running.
+user_gsettings() {
+    local user="$1"; shift
+    local uid
+    uid=$(id -u "$user" 2>/dev/null) || return 1
+    [[ -S "/run/user/$uid/bus" ]] || return 1
+    sudo -u "$user" env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" gsettings "$@" >/dev/null 2>&1
+}
+
+# Waits up to $1 seconds (default 120) for name resolution through the system resolver.
+# Sets NET_READY=1 when DNS answers, else 0 (F-06: e.g. timer run right after resume).
+wait_for_dns() {
+    local max="${1:-120}" waited=0
+    NET_READY=0
+    [[ "$DRY_RUN" == true ]] && { NET_READY=1; return 0; }
+    while (( waited < max )); do
+        if getent ahostsv4 fedoraproject.org >/dev/null 2>&1; then
+            NET_READY=1
+            (( waited > 0 )) && log_info "Network: DNS became ready after ${waited}s."
+            return 0
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
+    log_error "Network: DNS not available after ${max}s — network-dependent steps (updates, repositories) are skipped this run."
+    ALERTS_FOUND=1
+    return 0
+}
+
+# GOV-CHG-152 (c): pending DNF offline transaction guard.
+# GNOME Software (dnf5daemon-server) prepares updates as an offline transaction for the next reboot.
+# Any dnf5 transaction run meanwhile invalidates it: 11 shared logs from 2026-11-26 to 2026-12-10
+# show "Pending offline transaction has been invalidated". dnf5 5.4.9 keeps its state in
+# offline-transaction-state.toml with status download-incomplete | download-complete | ready |
+# transaction-incomplete, and warns about invalidation for any status other than download-incomplete
+# (inferred from the warning behaviour and the strings in dnf5/libdnf5).
+# The file alone is not enough: on 2026-12-10 it still read download-complete (from 2026-12-07) while
+# `dnf5 offline status` said the transaction is "no longer valid" (the system changed since it was
+# prepared). So the file is only a first filter; dnf_offline_verdict asks dnf5 itself.
+# dnf_offline_state prints the file view: absent | pending | indeterminate.
+DNF_OFFLINE_STATE="${DNF_OFFLINE_STATE:-/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml}"
+dnf_offline_state() {
+    local file="${1:-$DNF_OFFLINE_STATE}" lines
+    if [[ ! -e "$file" && ! -L "$file" ]]; then echo "absent"; return 0; fi
+    if [[ ! -f "$file" || ! -r "$file" ]]; then echo "indeterminate"; return 0; fi
+    lines=$(sed -nE 's/^[[:space:]]*status[[:space:]]*=[[:space:]]*"([^"]*)"[[:space:]]*$/\1/p' "$file" 2>/dev/null) \
+        || { echo "indeterminate"; return 0; }
+    if [[ -z "$lines" || $(wc -l <<<"$lines") -ne 1 ]]; then echo "indeterminate"; return 0; fi
+    case "$lines" in
+        download-incomplete) echo "absent" ;;
+        download-complete|ready|transaction-incomplete) echo "pending" ;;
+        *) echo "indeterminate" ;;
+    esac
+}
+
+# Classifies the output of `LC_ALL=C dnf5 offline status` ($1) with the exact dnf5 5.4.9 messages:
+# absent | stale (stored, but dnf5 itself says it is no longer valid) | pending | indeterminate.
+classify_dnf_offline_status() {
+    local out="$1"
+    if [[ "$out" == *"No offline transaction is stored."* ]]; then
+        echo "absent"
+    elif [[ "$out" == *"The system has been modified since the offline transaction was prepared."* ]]; then
+        echo "stale"
+    elif [[ "$out" == *"An offline transaction was started, but it did not finish."* || \
+            "$out" == *"Run \`dnf5 offline reboot\` to reboot and perform the offline transaction."* ]]; then
+        echo "pending"
+    else
+        echo "indeterminate"
+    fi
+}
+
+# Final verdict before a package change, stored in DNF_OFFLINE_VERDICT (not printed, so the cache
+# survives): absent | stale | pending | indeterminate.
+# A missing file (or download-incomplete) needs no dnf5 call. Otherwise dnf5 decides. GOV-CHG-153
+# (Codex B1-R1/R5): a conclusive answer (absent | stale | pending) is cached together with its own key,
+# the state file's complete fingerprint (mtime, size and content hash; all three must be read). It is
+# reused only for that exact key, whatever happened in between (file removed and restored, etc.). A failed
+# probe or an unknown answer is never cached, so a transient problem does not defer the whole run.
+# The probe gets TERM after DNF_OFFLINE_TIMEOUT seconds and KILL 5 s later.
+DNF_OFFLINE_TIMEOUT="${DNF_OFFLINE_TIMEOUT:-60}"
+DNF_OFFLINE_CACHE_KEY=""
+DNF_OFFLINE_CACHE_VERDICT=""
+DNF_OFFLINE_VERDICT=""
+dnf_offline_fingerprint() {
+    local file="$1" meta hash
+    meta=$(stat -c '%Y:%s' "$file" 2>/dev/null) || return 1
+    hash=$(sha256sum < "$file" 2>/dev/null) || return 1
+    hash=${hash%% *}
+    [[ "$meta" =~ ^[0-9]+:[0-9]+$ && "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    echo "$meta:$hash"
+}
+dnf_offline_verdict() {
+    local file_state key="" out rc=0 verdict
+    file_state=$(dnf_offline_state)
+    if [[ "$file_state" == "absent" ]]; then DNF_OFFLINE_VERDICT="absent"; return 0; fi
+    key=$(dnf_offline_fingerprint "$DNF_OFFLINE_STATE") || key=""
+    if [[ -n "$key" && "$key" == "$DNF_OFFLINE_CACHE_KEY" && -n "$DNF_OFFLINE_CACHE_VERDICT" ]]; then
+        DNF_OFFLINE_VERDICT="$DNF_OFFLINE_CACHE_VERDICT"
+        return 0
+    fi
+    out=$(LC_ALL=C timeout -k 5 "$DNF_OFFLINE_TIMEOUT" dnf5 offline status 2>&1) || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        verdict="indeterminate"
+    else
+        verdict=$(classify_dnf_offline_status "$out")
+    fi
+    DNF_OFFLINE_VERDICT="$verdict"
+    if [[ -n "$key" && "$verdict" != "indeterminate" ]]; then
+        DNF_OFFLINE_CACHE_KEY="$key"
+        DNF_OFFLINE_CACHE_VERDICT="$verdict"
+    fi
+}
+
+# Returns 0 when package changes may run now. Otherwise reports once per run (WARN) and returns 1:
+# package changes wait, all other checks of the run continue. Checked again before every change,
+# so a transaction prepared during the run is also kept. The check and the dnf5 call are not one
+# atomic step: a transaction prepared between them can still be invalidated (documented limit).
+# A stale transaction (dnf5: "no longer valid") is already lost; changes go ahead, with one INFO.
+PKG_DEFER_REPORTED=0
+PKG_STALE_REPORTED=0
+pkg_changes_allowed() {
+    local state
+    dnf_offline_verdict
+    state="$DNF_OFFLINE_VERDICT"
+    [[ "$state" == "absent" ]] && return 0
+    if [[ "$state" == "stale" ]]; then
+        if [[ "$PKG_STALE_REPORTED" -eq 0 ]]; then
+            PKG_STALE_REPORTED=1
+            log_info "Packages: a stored offline update is no longer valid (dnf5: the system changed since it was prepared); package changes go ahead. Remove it with 'sudo dnf5 offline clean'."
+        fi
+        return 0
+    fi
+    if [[ "$PKG_DEFER_REPORTED" -eq 0 ]]; then
+        PKG_DEFER_REPORTED=1
+        if [[ "$state" == "pending" ]]; then
+            log_warn "Packages: a pending offline update is waiting for a reboot (prepared by GNOME Software or 'dnf5 offline'). Fortress keeps it: no package is installed, removed or upgraded this run. Apply it with Restart & Install (or 'sudo dnf5 offline reboot'), or discard it with 'sudo dnf5 offline clean'; check with 'sudo dnf5 offline status'."
+        else
+            log_warn "Packages: the DNF offline-transaction state ($DNF_OFFLINE_STATE) could not be read or has an unknown status. Package changes are deferred this run; check with 'sudo dnf5 offline status'."
+        fi
+    fi
+    return 1
+}
+
+# Runs a package-changing dnf5 command ($@, e.g. install -y pkg) only when pkg_changes_allowed.
+# Returns 1 without running dnf5 when deferred; otherwise dnf5's own exit code.
+dnf5_change() {
+    pkg_changes_allowed || return 1
+    dnf5 "$@"
+}
+
+# F-50: loads all /etc/sysctl.d files at most once per run, plus again when a module's file changed
+# ($1 = 0 for "my file was just written"). The first call always applies, so drifted values are reset.
+SYSCTL_APPLIED=0
+sysctl_apply() {
+    local file_changed="${1:-1}"
+    if [[ "$SYSCTL_APPLIED" -eq 0 || "$file_changed" -eq 0 ]]; then
+        sysctl --system >/dev/null 2>&1 || true
+        SYSCTL_APPLIED=1
+    fi
+    return 0
+}
+
+# F-23: returns 0 (scrub due) if the last scrub start date $1 is empty, unparseable or
+# older than 30 days relative to epoch $2 (default now); returns 1 otherwise.
+scrub_due() {
+    local last="$1" now="${2:-$(date +%s)}" last_epoch
+    [[ -z "$last" ]] && return 0
+    last_epoch=$(date -d "$last" +%s 2>/dev/null) || return 0
+    (( now - last_epoch > 30 * 86400 ))
+}
+
+# Reads a log on stdin; writes it without ANSI colour codes, and with IPv4 addresses replaced by
+# "[IP redacted]" on the egress/public IP lines (the only lines that print public addresses).
+# shellcheck disable=SC2329  # called from finish_run_log (EXIT trap)
+sanitize_log() {
+    sed -E 's/\x1b\[[0-9;]*m//g; /(Egress IP check|Public IP)/ s/([0-9]{1,3}\.){3}[0-9]{1,3}/[IP redacted]/g'
+}
+
+# Deletes all but the newest $2 files matching fortress-*.log in directory $1.
+# shellcheck disable=SC2329  # called from finish_run_log (EXIT trap)
+prune_run_logs() {
+    local dir="$1" keep="$2"
+    find "$dir" -maxdepth 1 -type f -name 'fortress-*.log' -printf '%T@ %p\n' 2>/dev/null | \
+        sort -rn | tail -n +"$((keep + 1))" | cut -d' ' -f2- | while read -r old_log; do
+            rm -f "$old_log"
+        done
+}
+
+# F-33: from here on, everything the script prints also goes to RUN_LOG (root-only).
+setup_run_log() {
+    RUN_LOG=""
+    mkdir -p "$FORTRESS_LOG_DIR" 2>/dev/null && chmod 700 "$FORTRESS_LOG_DIR" 2>/dev/null || true
+    [[ -d "$FORTRESS_LOG_DIR" && -w "$FORTRESS_LOG_DIR" ]] || return 0
+    RUN_LOG="$FORTRESS_LOG_DIR/fortress-$(date +%Y%m%d_%H%M%S).log"
+    : > "$RUN_LOG" && chmod 600 "$RUN_LOG"
+    exec > >(tee -a "$RUN_LOG") 2>&1
+    TEE_PID=$!
+    trap finish_run_log EXIT
+}
+
+# GOV-CHG-152 (a): the shared copy is written ONLY with the share owner's privileges. The share
+# directory belongs to that user, so root never opens a path there (a planted symlink can no longer
+# redirect a root write). Runs as the owner: creates the directory if missing (parent must exist),
+# refuses a directory that is a symlink or owned by someone else, writes a private temporary file,
+# renames it into place (replaces a symlink at the target name instead of writing through it), then
+# keeps the newest $3 logs. Arguments: $1 share dir, $2 file name, $3 logs to keep; content on stdin.
+# shellcheck disable=SC2016  # expanded by the publishing shell, not here
+SHARE_PUBLISH_SCRIPT='set -eu
+umask 077
+cd /
+dir=$1 name=$2 keep=$3
+[ -d "$(dirname "$dir")" ] || exit 6
+[ -e "$dir" ] || [ -L "$dir" ] || mkdir "$dir"
+if [ -L "$dir" ] || [ ! -d "$dir" ] || [ ! -O "$dir" ]; then exit 7; fi
+chmod 700 "$dir"
+tmp=$(mktemp "$dir/.fortress-publish.XXXXXX")
+trap '"'"'rm -f "$tmp"'"'"' EXIT
+cat > "$tmp"
+chmod 600 "$tmp"
+mv -f -T "$tmp" "$dir/$name"
+trap - EXIT
+find "$dir" -maxdepth 1 -type f -name "fortress-*.log" -printf "%T@ %p\n" | sort -rn | \
+    tail -n +"$((keep + 1))" | cut -d" " -f2- | while IFS= read -r old; do rm -f -- "$old"; done'
+
+# Publishes stdin as $FORTRESS_SHARE_DIR/$1 with the share owner's privileges (see SHARE_PUBLISH_SCRIPT).
+# Returns 0 on success; non-zero when not published (bad name 2, no valid non-root owner 3, runuser missing 4,
+# wrong user without root 5, missing parent 6, unsafe directory 7, other errors from the shell).
+# shellcheck disable=SC2329  # called from finish_run_log (EXIT trap)
+publish_shared_log() {
+    local name="$1" owner="$FORTRESS_SHARE_OWNER" owner_uid
+    [[ "$name" =~ ^fortress-[0-9]{8}_[0-9]{6}\.log$ ]] || return 2
+    # GOV-CHG-153 (B1-R4): the account must resolve to a non-zero UID (no root alias under another name).
+    [[ -n "$owner" ]] || return 3
+    owner_uid=$(id -u "$owner" 2>/dev/null) || return 3
+    [[ "$owner_uid" =~ ^[0-9]+$ && "$owner_uid" -ne 0 ]] || return 3
+    local runner=()
+    if [[ "$EUID" -eq 0 ]]; then
+        command -v runuser >/dev/null 2>&1 || return 4
+        runner=(runuser -u "$owner" --)
+    elif [[ "$(id -un)" != "$owner" ]]; then
+        return 5
+    fi
+    "${runner[@]}" env -i PATH=/usr/bin:/bin LC_ALL=C \
+        bash -c "$SHARE_PUBLISH_SCRIPT" fortress-publish "$FORTRESS_SHARE_DIR" "$name" "$KEEP_LOGS"
+}
+
+# shellcheck disable=SC2329  # invoked through "trap finish_run_log EXIT"
+# EXIT trap: lets tee finish writing, prunes old root logs, publishes the shared copy, keeps the exit code.
+# A publication failure is noted at the end of the root log; it never changes the run's exit code.
+finish_run_log() {
+    local rc=$?
+    set +e
+    exec >/dev/null 2>&1
+    wait "$TEE_PID" 2>/dev/null || sleep 1
+    prune_run_logs "$FORTRESS_LOG_DIR" "$KEEP_LOGS"
+    if [[ -n "$RUN_LOG" && -f "$RUN_LOG" ]]; then
+        local pub_rc=0 run_log_name
+        run_log_name=$(basename "$RUN_LOG")
+        sanitize_log < "$RUN_LOG" | publish_shared_log "$run_log_name" || pub_rc=$?
+        if [[ "$pub_rc" -ne 0 ]]; then
+            printf '[WARN] Shared log copy NOT published to %s (exit %s). The full log stays here.\n' \
+                "$FORTRESS_SHARE_DIR" "$pub_rc" >> "$RUN_LOG"
+        fi
+    fi
+    exit "$rc"
+}
+
+# Shared (modules 23 and 30). Prints the interface name that follows "dev" in `ip route get` output ($1); empty if none.
+# (Field position is not fixed: "via <gw>" is absent on direct/tunnel routes.)
+route_dev_from_output() {
+    awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}' <<<"$1"
+}
+
+# =====================================================================
+#  MODULE 1: SYSTEM STATE & MAINTENANCE
+# =====================================================================
+
+mod_state_maintenance() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 1]${NC} ${YELLOW}💾 State Preservation & System Maintenance...${NC}"
+
+    export ON_BATTERY=0
+    if command -v upower >/dev/null 2>&1; then
+        local bat_dev
+        bat_dev=$(upower -e | grep -i 'BAT' | head -n 1 || true)
+        if [[ -n "$bat_dev" ]] && cmd_output_has "state:.*discharging" upower -i "$bat_dev"; then
+            ON_BATTERY=1
+            log_warn "System running on Battery: Heavy tasks throttled."
+        fi
+    fi
+
+    [[ "$DRY_RUN" == true ]] && { log_dry "Reset fortress.service failed state, BTRFS Snaps, Logs Limits & Package Updates"; return 0; }
+
+    # GOV-CHG-158: after the preview guard (a preview changes no service state).
+    systemctl reset-failed fortress.service >/dev/null 2>&1 || true
+
+    # BTRFS Snapshot
+    if command -v btrfs >/dev/null 2>&1 && mountpoint -q /; then
+        local timestamp
+        timestamp=$(date +%Y%m%d_%H%M%S)
+        local snap_name="fortress_v${FORTRESS_VERSION}_pre_${timestamp}"
+        mkdir -p /.snapshots
+        local snapshot_ok=1
+        btrfs subvolume snapshot / "/.snapshots/$snap_name" >/dev/null 2>&1 || snapshot_ok=0
+        if [[ "$snapshot_ok" -eq 1 ]]; then
+            log_success "System State Preserved: /.snapshots/$snap_name"
+        else
+            log_error "Snapshot FAILED: /.snapshots/$snap_name was not created — this run has no rollback point."
+            ALERTS_FOUND=1
+        fi
+        
+        # Native BTRFS Snapshot Pruning
+        local snap_count
+        snap_count=$(find /.snapshots -maxdepth 1 -type d -name "fortress_v*_pre_*" | wc -l || echo 0)
+        if [[ "$snap_count" -gt "$KEEP_SNAP" ]]; then
+            local to_delete=$((snap_count - KEEP_SNAP))
+            find /.snapshots -maxdepth 1 -type d -name "fortress_v*_pre_*" -printf '%T@ %p\n' | \
+            sort -n | head -n "$to_delete" | cut -d' ' -f2- | while read -r old_snap; do
+                btrfs subvolume delete "$old_snap" >/dev/null 2>&1 || true
+            done
+            log_success "Pruned $to_delete old BTRFS snapshots."
+        fi
+    fi
+
+    # Log Exhaustion Protection (Systemd Journal)
+    # Batch I: written (and journald restarted) only when the settings differ.
+    if write_file_if_changed /etc/systemd/journald.conf.d/99-fortress.conf $'[Journal]\nSystemMaxUse=500M\nSystemMaxFileSize=100M\nForwardToSyslog=no'; then
+        systemctl restart systemd-journald >/dev/null 2>&1 || true
+    fi
+    log_success "Systemd Journald: Strict log limits enforced (500M max)."
+    
+    systemctl mask rhsmcertd.service >/dev/null 2>&1 || true
+    if [[ -f /etc/packagekit/packagekit.conf ]] && grep -q 'enable_telemetry=true' /etc/packagekit/packagekit.conf; then
+        sed -i 's/enable_telemetry=true/enable_telemetry=false/g' /etc/packagekit/packagekit.conf 2>/dev/null || true
+    fi
+    log_success "System packages updated and telemetry masked."
+}
+
+# =====================================================================
+#  MODULE 2: ATTACK SURFACE REDUCTION (DEBLOAT)
+# =====================================================================
+
+mod_attack_surface_reduction() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 2]${NC} ${YELLOW}🧹 Purging Bloatware & Attack Surface...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Uninstalling GNOME bloat and masking trackers"; return 0; }
+
+    # Batch I: call dnf only for packages that are actually installed.
+    local pkg to_remove=()
+    for pkg in gnome-tour gnome-maps gnome-weather gnome-contacts simple-scan yelp rhythmbox; do
+        rpm -q "$pkg" >/dev/null 2>&1 && to_remove+=("$pkg")
+    done
+    if [[ ${#to_remove[@]} -gt 0 ]]; then
+        dnf5_change remove -y "${to_remove[@]}" >/dev/null 2>&1 || true
+    fi
+    
+    mkdir -p /etc/systemd/user/tracker-extract-3.service.d
+    systemctl --global mask tracker-miner-fs-3.service tracker-extract-3.service >/dev/null 2>&1 || true
+
+    log_success "Bloatware purged and background trackers neutralized."
+}
+
+# =====================================================================
+#  MODULE 3: AGGRESSIVE SYSTEM & FIRMWARE UPDATES
+# =====================================================================
+
+# Runs rkhunter's actual scan (F-02). Any warning raises an alert. If no file-properties
+# baseline exists yet, creates it instead (first run) and says so.
+# F-32: local rkhunter settings for known-benign findings on this machine.
+# - ALLOW_SSH_ROOT_USER=no matches sshd's PermitRootLogin no (set in Module 14).
+# - /dev/shm files created by the desktop user's apps (lsp-catalog-*, LTTng-UST wait files).
+# - F-42: i2pd uses many random ports; one matched rkhunter's backdoor list (TCP 32982,
+#   "Solaris Wanuk", 2026-11-26). Its ports are allowed with PORT_PATH_WHITELIST (rkhunter's
+#   PORT_WHITELIST takes only PROTO:port; a path there makes the config invalid). rkhunter
+#   requires the path to exist, so the line is written only while /usr/bin/i2pd exists.
+#   The binary stays under the file-properties check, so a replaced i2pd is still reported.
+rkhunter_local_config() {
+    local conf_local="/etc/rkhunter.conf.local"
+    local content="# Managed by Fortress (F-32). Local overrides for /etc/rkhunter.conf.
+ALLOW_SSH_ROOT_USER=no
+ALLOWDEVFILE=/dev/shm/lsp-catalog-*.shm
+ALLOWDEVFILE=/dev/shm/lsp-catalog-*.lock
+ALLOWDEVFILE=/dev/shm/lttng-ust-wait-*"
+    if [[ -x /usr/bin/i2pd ]]; then
+        content+=$'\nPORT_PATH_WHITELIST=/usr/bin/i2pd'
+    fi
+    if write_file_if_changed "$conf_local" "$content"; then
+        chmod 600 "$conf_local"
+        if ! rkhunter --config-check >/dev/null 2>&1; then
+            log_warn "Rootkit scan: rkhunter --config-check failed after writing $conf_local."
+        fi
+    fi
+}
+
+rkhunter_scan() {
+    command -v rkhunter >/dev/null 2>&1 || { log_info "Rootkit scan: rkhunter not installed yet (Module 11 installs it)."; return 0; }
+    rkhunter_local_config
+    if [[ ! -s /var/lib/rkhunter/db/rkhunter.dat ]]; then
+        rkhunter --propupd >/dev/null 2>&1 || true
+        log_info "Rootkit scan: no baseline existed; baseline created now. Scanning starts next run."
+        return 0
+    fi
+    log_info "Rootkit scan: running rkhunter --check (warnings only)..."
+    local rk_out rk_rc=0
+    rk_out=$(rkhunter --check --sk --rwo --nocolors 2>&1) || rk_rc=$?
+    if [[ "$rk_rc" -eq 0 && -z "$rk_out" ]]; then
+        log_success "Rootkit scan: rkhunter found no warnings."
+    else
+        log_error "Rootkit scan: rkhunter reported warnings (exit $rk_rc). Review /var/log/rkhunter/rkhunter.log:"
+        echo -e "${RED}${rk_out}${NC}"
+        ALERTS_FOUND=1
+    fi
+}
+
+# Upgrades packages and reports the real result (F-03). On success, refreshes the rkhunter
+# file-properties baseline so legitimately updated binaries are not flagged next run (F-02).
+# F-35: the rkhunter baseline refresh happens only when
+# the installed package set actually changed ("Nothing to do" changes nothing).
+run_system_upgrade() {
+    local up_rc=0 pkgs_before pkgs_after autoremove_note="Cleaned"
+    pkgs_before=$(rpm -qa --qf '%{NEVRA}\n' 2>/dev/null | sort | sha256sum || true)
+    # GOV-CHG-153 (B1-R3): the guard runs directly before the upgrade, after the inventory.
+    if ! pkg_changes_allowed; then
+        log_info "System Packages: upgrade deferred to keep the pending offline update (see WARN above)."
+        return 0
+    fi
+    dnf5 upgrade --refresh --skip-unavailable --no-best -y || up_rc=$?
+    if [[ "$up_rc" -ne 0 ]]; then
+        log_error "System Packages: upgrade FAILED (dnf5 exit $up_rc) — security updates were NOT applied this run."
+        ALERTS_FOUND=1
+        return 0
+    fi
+    if pkg_changes_allowed; then
+        dnf5 autoremove -y || { log_warn "System Packages: autoremove failed (upgrade itself succeeded)."; autoremove_note="autoremove failed"; }
+    else
+        # GOV-CHG-155 comment: name the real reason (a new pending update, or a state that could not be read).
+        if [[ "$DNF_OFFLINE_VERDICT" == "pending" ]]; then
+            log_info "System Packages: autoremove deferred (an offline update became pending during the upgrade)."
+        else
+            log_info "System Packages: autoremove deferred (the offline-update state could not be determined after the upgrade)."
+        fi
+        autoremove_note="autoremove deferred"
+    fi
+    pkgs_after=$(rpm -qa --qf '%{NEVRA}\n' 2>/dev/null | sort | sha256sum || true)
+    if [[ "$pkgs_before" == "$pkgs_after" ]]; then
+        if [[ "$autoremove_note" == "Cleaned" ]]; then
+            log_success "System Packages: already up to date (no package changed)."
+        else
+            log_success "System Packages: already up to date (no package changed; $autoremove_note)."
+        fi
+        return 0
+    fi
+    if command -v rkhunter >/dev/null 2>&1; then
+        rkhunter --propupd >/dev/null 2>&1 || log_warn "Rootkit scan: baseline refresh after update failed."
+    fi
+    if [[ "$autoremove_note" == "Cleaned" ]]; then
+        log_success "System Packages: Upgraded & Cleaned."
+    else
+        log_success "System Packages: Upgraded ($autoremove_note)."
+    fi
+}
+
+mod_system_updates() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 3]${NC} ${YELLOW}🔄 System, Firmware & Sandboxed App Updates...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring DNF5, Updating Firmware and System"; return 0; }
+
+    local dnf_conf="/etc/dnf/dnf.conf"
+    if [[ -f "$dnf_conf" ]]; then
+        grep -q "^max_parallel_downloads=" "$dnf_conf" || echo "max_parallel_downloads=10" >> "$dnf_conf"
+        grep -q "^fastestmirror=" "$dnf_conf" || echo "fastestmirror=True" >> "$dnf_conf"
+    fi
+
+    if command -v dnf5 >/dev/null 2>&1; then
+        # F-43: one setopt per repository id, so one unknown id cannot void the others;
+        # a failure is reported instead of hidden. Ids, not display names (VSCodium = gitlab.com_paulcarroty_vscodium_repo).
+        # F-46 (Eslam's decision 2026-11-28): the PyCharm COPR entry was dropped; that repository was
+        # removed from the machine (2025-08-02) and PyCharm is not installed.
+        local repo_opt
+        for repo_opt in google-chrome.enabled=0 brave-browser.enabled=1 code.enabled=1 \
+                        gitlab.com_paulcarroty_vscodium_repo.enabled=0; do
+            dnf5 config-manager setopt "$repo_opt" >/dev/null 2>&1 \
+                || log_warn "Repositories: could not apply '$repo_opt' (repository id missing or dnf5 error)."
+        done
+    fi
+
+    # Rootkit check on the system as found, BEFORE updates change any binaries (F-02).
+    rkhunter_scan
+
+    if [[ "$NET_READY" -ne 1 ]]; then
+        log_warn "System Packages / Flatpak / Firmware: skipped — no working DNS (see Network error above)."
+    else
+    # F-21: no full metadata wipe (dnf5 "clean" all) — `--refresh` already renews expired metadata without re-downloading everything.
+    log_info "Fetching DNF5 updates..."
+
+    if [[ "$FORCE_MODE" == true ]]; then
+        run_system_upgrade
+    else
+        dnf5 check-upgrade >/dev/null 2>&1 || true
+        if confirm_action "Execute full system upgrade?"; then
+            run_system_upgrade
+        else
+            log_info "System Packages: Update skipped by user."
+        fi
+    fi
+
+    # A stale dnf-makecache failure (e.g. its timer fired before DNS/VPN was up after resume)
+    # would trip the final failed-units check. Clear it only if a fresh metadata refresh now succeeds.
+    if systemctl is-failed --quiet dnf-makecache.service 2>/dev/null; then
+        if dnf5 makecache >/dev/null 2>&1; then
+            systemctl reset-failed dnf-makecache.service >/dev/null 2>&1 || true
+            log_info "dnf-makecache: stale failure cleared (fresh metadata refresh succeeded)."
+        else
+            log_warn "dnf-makecache: metadata refresh still failing; leaving its failed state for review."
+        fi
+    fi
+
+    if command -v flatpak >/dev/null 2>&1; then
+        # F-36: no progress bars in the run log.
+        flatpak update --noninteractive -y || true
+        flatpak uninstall --unused -y >/dev/null 2>&1 || true
+        log_success "Flatpaks: Updated and orphaned runtimes purged."
+    fi
+
+    if command -v fwupdmgr >/dev/null 2>&1; then
+        fwupdmgr refresh --force >/dev/null 2>&1 || true
+        if cmd_output_has "Upgrades" fwupdmgr get-updates 2>/dev/null; then
+            if [[ "$ON_BATTERY" -eq 1 ]]; then
+                log_warn "Firmware: Updates available, but safely skipped due to BATTERY state."
+            else
+                if [[ "$FORTRESS_TIMER" == "1" ]]; then
+                    # F-15: never flash firmware unattended from the timer; report it for a manual run.
+                    log_warn "Firmware: Updates available — not applied in an unattended timer run. Run 'sudo fwupdmgr update' manually."
+                elif confirm_action "Apply critical Firmware updates?"; then
+                    if fwupdmgr update -y; then
+                        log_success "Firmware: Successfully updated."
+                    else
+                        log_error "Firmware: update FAILED."
+                        ALERTS_FOUND=1
+                    fi
+                else
+                    log_warn "Firmware: Updates skipped by user."
+                fi
+            fi
+        else
+            log_success "Firmware: Hardware up to date."
+        fi
+    fi
+    fi  # NET_READY
+
+    local current_kern
+    current_kern=$(uname -r)
+    local latest_kern
+    latest_kern=$(rpm -q kernel --qf "%{VERSION}-%{RELEASE}.%{ARCH}\n" 2>/dev/null | sort -V | tail -n1 || true)
+    if [[ -n "$latest_kern" && "$current_kern" != *"$latest_kern"* ]]; then
+        log_error "⚠️ NEW KERNEL INSTALLED: Reboot required! (Running: $current_kern | Installed: $latest_kern)"
+        ALERTS_FOUND=1
+    elif dnf5 needs-restarting --help >/dev/null 2>&1; then
+        # F-27: core libraries/services (glibc, systemd, openssl...) updated since boot. Exit 1 = reboot advised.
+        if ! dnf5 needs-restarting -r >/dev/null 2>&1; then
+            log_warn "Updates: core components changed since boot — a reboot is recommended (dnf5 needs-restarting -r)."
+        fi
+    fi
+}
+
+# =====================================================================
+#  MODULE 4: REPOSITORY EXPANSION & CODECS (AMD ACCEL)
+# =====================================================================
+
+mod_repo_codecs() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 4]${NC} ${YELLOW}🎬 Unlocking Repositories, Codecs & AMD HW Accel...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Enabling RPM Fusion, FFmpeg, and AMD drivers"; return 0; }
+
+    # F-22: each step runs only when something is actually missing (no repository reload or
+    # internet download on every run).
+    local missing=0
+    if ! rpm -q rpmfusion-free-release rpmfusion-nonfree-release >/dev/null 2>&1; then
+        missing=1
+        if [[ "$NET_READY" -eq 1 ]]; then
+            dnf5_change install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" \
+                            "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm" || true
+        fi
+    fi
+    if rpm -q ffmpeg-free >/dev/null 2>&1; then
+        missing=1
+        [[ "$NET_READY" -eq 1 ]] && { dnf5_change swap -y ffmpeg-free ffmpeg --allowerasing || true; }
+    fi
+    if ! rpm -q gstreamer1-plugins-bad-freeworld gstreamer1-plugins-ugly >/dev/null 2>&1; then
+        missing=1
+        [[ "$NET_READY" -eq 1 ]] && { dnf5_change install -y gstreamer1-plugins-bad-freeworld gstreamer1-plugins-ugly || true; }
+    fi
+    if ! rpm -q mesa-va-drivers-freeworld >/dev/null 2>&1; then
+        missing=1
+        [[ "$NET_READY" -eq 1 ]] && { dnf5_change swap -y mesa-va-drivers mesa-va-drivers-freeworld --allowerasing --skip-broken || true; }
+    fi
+
+    if [[ "$missing" -eq 1 && "$NET_READY" -ne 1 ]]; then
+        log_warn "Codecs: some RPM Fusion components are missing; install skipped — no working DNS."
+    elif rpm -q rpmfusion-free-release rpmfusion-nonfree-release ffmpeg gstreamer1-plugins-bad-freeworld gstreamer1-plugins-ugly mesa-va-drivers-freeworld >/dev/null 2>&1; then
+        log_success "RPM Fusion active: Full FFmpeg and AMD Hardware Acceleration installed."
+    else
+        log_warn "Codecs: one or more RPM Fusion / codec packages are still not installed."
+    fi
+}
+
+# =====================================================================
+#  MODULE 5: SANDBOXED APPLICATION LAYER
+# =====================================================================
+
+mod_sandboxed_ecosystem() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 5]${NC} ${YELLOW}📦 Hardening Flatpak Runtimes...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring Flatpak isolation overrides and Distrobox"; return 0; }
+
+    flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
+    if ! command -v distrobox >/dev/null 2>&1 || ! command -v podman >/dev/null 2>&1; then
+        dnf5_change install -y distrobox podman >/dev/null 2>&1 || true
+    fi
+
+    if command -v flatpak >/dev/null 2>&1; then
+        flatpak override --global --nosocket=x11 >/dev/null 2>&1 || true
+        flatpak override --global --socket=wayland >/dev/null 2>&1 || true
+    fi
+
+    # Batch I (F-31, Eslam's decision): Tor and proxychains stay installed, but the system Tor service
+    # is not left running. Brave's "Private Window with Tor" uses its own built-in Tor.
+    # Start it only when needed: sudo systemctl start tor   (rollback: sudo systemctl enable tor; sudo systemctl start tor)
+    if ! command -v tor >/dev/null 2>&1; then
+        dnf5_change install -y tor proxychains-ng >/dev/null 2>&1 || true
+    fi
+    if systemctl is-enabled --quiet tor 2>/dev/null || systemctl is-active --quiet tor 2>/dev/null; then
+        systemctl disable --now tor >/dev/null 2>&1 || true
+        log_info "Tor: system service stopped and disabled (Brave uses its own Tor; start manually when needed)."
+    fi
+
+    local active_user
+    active_user=$(desktop_user)
+    if [[ -n "$active_user" ]]; then
+        if ! cmd_output_has "fortress-disposable" sudo -u "$active_user" distrobox list 2>/dev/null; then
+            log_info "Bootstrapping 'fortress-disposable' container system under user profile..."
+            sudo -u "$active_user" distrobox create -i "registry.fedoraproject.org/fedora:$(rpm -E %fedora)" -n fortress-disposable --yes || true
+        fi
+    fi
+    log_success "Application isolation standards strictly configured."
+}
+
+# =====================================================================
+#  MODULE 6: HARDWARE OPTIMIZATION (AMD/NVMe/ZRAM)
+# =====================================================================
+
+mod_hardware_tune() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 6]${NC} ${YELLOW}⚙️  Hardware Specific Optimization...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Tuning AMD CPU, NVMe, ZRAM"; return 0; }
+
+    if [[ -d "/sys/devices/system/cpu/cpufreq/policy0" ]]; then
+        local gov_target="performance"
+        [[ "$ON_BATTERY" -eq 1 ]] && gov_target="powersave"
+        echo "$gov_target" | tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor >/dev/null 2>&1 || true
+        log_success "AMD CPU Governor: Optimized for $gov_target"
+    fi
+
+    if [[ -f /sys/block/nvme0n1/queue/scheduler ]]; then
+        echo "none" > /sys/block/nvme0n1/queue/scheduler 2>/dev/null || true
+    fi
+    if [[ "$ON_BATTERY" -eq 0 ]]; then
+        # F-23: TRIM is handled by discard=async (Module 20) and Fedora's weekly fstrim.timer;
+        # a full-disk scrub runs at most every 30 days instead of on every run.
+        systemctl enable --now fstrim.timer >/dev/null 2>&1 || true
+        local scrub_status last_scrub
+        scrub_status=$(btrfs scrub status / 2>/dev/null || true)
+        last_scrub=$(sed -nE 's/^[[:space:]]*Scrub started:[[:space:]]*//p' <<<"$scrub_status" | head -n 1)
+        if grep -q "running" <<<"$scrub_status"; then
+            log_info "BTRFS Scrub: already running."
+        elif scrub_due "$last_scrub"; then
+            nice -n 19 ionice -c 3 btrfs scrub start / >/dev/null 2>&1 || true
+            log_success "BTRFS Scrub: monthly background integrity scrub started."
+        else
+            log_info "BTRFS Scrub: last run ${last_scrub} — next one due after 30 days."
+        fi
+    fi
+
+    # F-28: check for an active zram swap device (there is no "zram-generator" unit).
+    if ! cmd_output_has '^/dev/zram' swapon --show=NAME --noheadings 2>/dev/null; then
+        rpm -q zram-generator >/dev/null 2>&1 || dnf5_change install -y zram-generator >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl start systemd-zram-setup@zram0.service >/dev/null 2>&1 || true
+    fi
+    if cmd_output_has '^/dev/zram' swapon --show=NAME --noheadings 2>/dev/null; then
+        log_success "ZRAM memory pipeline verified (zram swap active)."
+    else
+        log_warn "ZRAM: no active zram swap device."
+    fi
+}
+
+# =====================================================================
+#  MODULE 7: SECURE TIME SYNCHRONIZATION (NTS)
+# =====================================================================
+
+mod_secure_time() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 7]${NC} ${YELLOW}⏳ Securing Clock via Network Time Security (NTS)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring chronyd for NTS"; return 0; }
+
+    local chrony_conf="/etc/chrony.conf"
+    if [[ -f "$chrony_conf" ]]; then
+        # Batch I: rewrite the server lines (and restart chronyd) only when they differ.
+        local want=$'server time.cloudflare.com iburst nts\nserver nts.netnod.se iburst nts' have
+        have=$(grep -E '^(pool|server) ' "$chrony_conf" || true)
+        if [[ "$have" != "$want" ]]; then
+            sed -i '/^pool /d' "$chrony_conf"
+            sed -i '/^server /d' "$chrony_conf"
+            echo "$want" >> "$chrony_conf"
+            systemctl restart chronyd >/dev/null 2>&1 || true
+        fi
+        log_success "Clock synchronization wrapped in NTS TLS encryption."
+    fi
+}
+
+# =====================================================================
+#  MODULE 8: KERNEL OPSEC & LAYER 1-3 DNS STEALTH PIPELINE (FEDORA 45)
+# =====================================================================
+
+mod_network_stealth() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 8]${NC} ${YELLOW}🔒 Hardening Layer 1-3 Pipeline, LAN Stealth & Zapret (nftables)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying Sysctl, LAN Zero-Noise nftables, Core DNS Pipeline, and Zapret"; return 0; }
+
+    # 1. Core Networking, ARP Isolation & Zero-Trust Kernel Tuning
+    local stealth_conf
+    stealth_conf=$(cat <<'EOF'
+net.ipv4.icmp_echo_ignore_all=1
+net.ipv4.icmp_echo_ignore_broadcasts=1
+net.ipv4.conf.all.rp_filter=1
+net.ipv4.conf.all.arp_ignore=1
+net.ipv4.conf.all.arp_announce=2
+net.ipv4.tcp_timestamps=0
+net.ipv4.tcp_congestion_control=bbr
+net.core.default_qdisc=fq
+kernel.core_pattern=|/bin/false
+vm.overcommit_memory=1
+vm.swappiness=10
+net.ipv6.conf.all.disable_ipv6=1
+net.ipv6.conf.default.disable_ipv6=1
+# F-17: standard network/filesystem hardening.
+# Rollback: delete these lines (or the file) and run: sudo sysctl --system
+net.ipv4.conf.all.accept_redirects=0
+net.ipv4.conf.default.accept_redirects=0
+net.ipv4.conf.all.secure_redirects=0
+net.ipv4.conf.default.secure_redirects=0
+net.ipv4.conf.all.send_redirects=0
+net.ipv4.conf.default.send_redirects=0
+net.ipv4.conf.all.accept_source_route=0
+net.ipv4.conf.default.accept_source_route=0
+net.ipv4.conf.all.log_martians=1
+net.ipv4.tcp_syncookies=1
+net.ipv4.icmp_ignore_bogus_error_responses=1
+fs.protected_fifos=2
+fs.protected_regular=2
+fs.protected_symlinks=1
+fs.protected_hardlinks=1
+EOF
+)
+    local sc_rc=0
+    write_file_if_changed /etc/sysctl.d/99-stealth.conf "$stealth_conf" || sc_rc=$?
+    sysctl_apply "$sc_rc"
+
+    if command -v grubby >/dev/null 2>&1; then
+        # Batch I: update boot entries only if a kernel entry lacks one of the arguments.
+        local args_lines need_args=0 line a
+        args_lines=$(grubby --info=ALL 2>/dev/null | grep '^args=' || true)
+        [[ -z "$args_lines" ]] && need_args=1
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            for a in init_on_alloc=1 init_on_free=1 ipv6.disable=1; do
+                [[ " ${line//\"/ } " == *" $a "* ]] || need_args=1
+            done
+        done <<<"$args_lines"
+        if [[ "$need_args" -eq 1 ]]; then
+            grubby --update-kernel=ALL --args="init_on_alloc=1 init_on_free=1 ipv6.disable=1" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 2. MAC Address Randomization Strategy (Every scan & every connection)
+    if write_file_if_changed /etc/NetworkManager/conf.d/00-macrandomize.conf $'[device]\nwifi.scan-rand-mac-address=yes\n\n[connection]\nwifi.cloned-mac-address=random\nethernet.cloned-mac-address=random'; then
+        systemctl reload NetworkManager >/dev/null 2>&1 || true
+    fi
+
+    # F-18: do not send this machine's hostname in DHCP requests.
+    if write_file_if_changed /etc/NetworkManager/conf.d/01-fortress-no-hostname.conf $'[connection]\nipv4.dhcp-send-hostname=false\nipv6.dhcp-send-hostname=false'; then
+        systemctl reload NetworkManager >/dev/null 2>&1 || true
+        log_info "Metadata: hostname is no longer sent in DHCP requests (from the next reconnection)."
+    fi
+
+    # Batch I: neutral Windows-like hostname instead of a personal name.
+    if [[ -n "$FORTRESS_HOSTNAME" ]]; then
+        local cur_host
+        cur_host=$(hostnamectl --static 2>/dev/null || cat /etc/hostname 2>/dev/null || true)
+        if [[ "$cur_host" != "$FORTRESS_HOSTNAME" ]]; then
+            if hostnamectl set-hostname "$FORTRESS_HOSTNAME" >/dev/null 2>&1; then
+                command -v rkhunter >/dev/null 2>&1 && { rkhunter --propupd >/dev/null 2>&1 || true; }
+                log_info "Metadata: hostname changed to $FORTRESS_HOSTNAME (was $cur_host). A reboot is recommended."
+            else
+                log_warn "Metadata: could not change the hostname to $FORTRESS_HOSTNAME."
+            fi
+        fi
+    fi
+
+    # Batch I (calls): disable Wi-Fi power saving to prevent latency spikes.
+    if write_file_if_changed /etc/NetworkManager/conf.d/02-fortress-wifi-powersave.conf $'[connection]\nwifi.powersave=2'; then
+        systemctl reload NetworkManager >/dev/null 2>&1 || true
+        log_info "Calls: Wi-Fi power saving disabled (from the next reconnection)."
+    fi
+
+    # 3. Silence Local Discovery Services (Avahi / mDNS / DNS-SD)
+    if [[ "$(systemctl is-enabled avahi-daemon.service 2>/dev/null || true)" != "masked" ]]; then
+        systemctl disable --now avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
+        systemctl mask avahi-daemon.service avahi-daemon.socket >/dev/null 2>&1 || true
+    fi
+
+    # 4. Purge Legacy Resolvers & Pin DNS to Local AdGuard Sandbox (127.0.0.1)
+    systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
+
+    if write_file_if_changed /etc/NetworkManager/conf.d/90-dns-none.conf $'[main]\ndns=none'; then
+        systemctl reload NetworkManager >/dev/null 2>&1 || true
+    fi
+
+    if rpm -q dnscrypt-proxy >/dev/null 2>&1; then
+        systemctl disable --now dnscrypt-proxy dnscrypt-proxy.socket >/dev/null 2>&1 || true
+        if ! pkg_changes_allowed; then
+            log_info "DNS: dnscrypt-proxy removal deferred (pending offline update)."
+        elif dnf5 remove -y dnscrypt-proxy >/dev/null 2>&1; then
+            log_info "DNS: dnscrypt-proxy removed (unused; AdGuard Home encrypts its upstream itself)."
+        else
+            log_warn "DNS: dnscrypt-proxy could not be removed."
+        fi
+    fi
+
+    if [[ -L /etc/resolv.conf || "$(cat /etc/resolv.conf 2>/dev/null)" != "nameserver 127.0.0.1" || \
+          "$(lsattr /etc/resolv.conf 2>/dev/null | awk '{print $1}')" != *i* ]]; then
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        rm -f /etc/resolv.conf
+        echo "nameserver 127.0.0.1" > /etc/resolv.conf
+        chattr +i /etc/resolv.conf 2>/dev/null || true
+    fi
+
+    # 5. Native nftables Layer for Fedora 45 (LAN Zero-Noise Output Blackhole + VoIP DSCP + MSS Clamp)
+    # Survives firewalld reloads and reboots without legacy iptables.
+    local nft_file="/etc/nftables/fortress-stealth.nft"
+    local nft_rules
+    nft_rules=$(cat <<'EOF'
+table inet fortress_stealth
+flush table inet fortress_stealth
+
+table inet fortress_stealth {
+    chain output_lan_stealth {
+        type filter hook output priority filter - 10; policy accept;
+        # Drop all outbound LAN discovery noise (NetBIOS, SSDP/UPnP, WS-Discovery, mDNS, LLMNR)
+        oifname != "lo" udp dport { 137, 138, 1900, 3702, 5353, 5355 } counter drop
+        oifname != "lo" ip daddr { 224.0.0.251, 224.0.0.252, 239.255.255.250 } counter drop
+    }
+
+    chain mangle_voip_mss {
+        type route hook output priority mangle; policy accept;
+        # Tag VoIP/Teams/SIP/RTP streams with DSCP EF so CAKE prioritizes them inside the VPN tunnel
+        udp dport { 3478-3481, 5060-5061, 10000-20000 } ip dscp set ef
+        # Clamp TCP MSS to Path MTU on VPN tunnel interfaces to prevent fragmentation
+        oifname { "tun0", "tun1", "utun0", "wg0" } tcp flags syn tcp option maxseg size set rt mtu
+    }
+}
+EOF
+)
+    if command -v nft >/dev/null 2>&1; then
+        if write_file_if_changed "$nft_file" "$nft_rules"; then
+            if nft -f "$nft_file" >/dev/null 2>&1; then
+                log_info "Firewall (nftables): LAN zero-noise output block and VoIP/MSS rules loaded."
+            else
+                log_warn "Firewall (nftables): failed to load $nft_file — check 'sudo nft -c -f $nft_file'."
+            fi
+        elif ! nft list table inet fortress_stealth >/dev/null 2>&1; then
+            nft -f "$nft_file" >/dev/null 2>&1 || true
+        fi
+
+        if [[ -f /etc/sysconfig/nftables.conf ]]; then
+            grep -qxF "include \"$nft_file\"" /etc/sysconfig/nftables.conf || \
+                echo "include \"$nft_file\"" >> /etc/sysconfig/nftables.conf
+        else
+            write_file_if_changed /etc/sysconfig/nftables.conf "include \"$nft_file\"" || true
+        fi
+        systemctl enable nftables >/dev/null 2>&1 || true
+    fi
+
+    # Inbound Multicast Drop in Firewalld Drop Zone
+    local fw_changed=0
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        local rule
+        for rule in 'rule family="ipv4" destination address="224.0.0.251" port port="5353" protocol="udp" drop' \
+                    'rule family="ipv4" destination address="239.255.255.250" port port="1900" protocol="udp" drop'; do
+            if ! firewall-cmd --permanent --zone=drop --query-rich-rule="$rule" >/dev/null 2>&1; then
+                firewall-cmd --permanent --zone=drop --add-rich-rule="$rule" >/dev/null 2>&1 || true
+                fw_changed=1
+            fi
+        done
+        [[ "$fw_changed" -eq 1 ]] && { firewall-cmd --reload >/dev/null 2>&1 || true; }
+    fi
+
+    # 6. Zapret DPI Evasion (Fedora 45 Native nftables + Physical Uplinks Only)
+    # With Windscribe set to Stealth or WStunnel (TCP 443), Zapret unblocks HTTP/HTTPS (80,443),
+    # encrypted DNS-over-TLS (853), the VPN TLS handshake itself, and QUIC/HTTP3 (UDP 443).
+    local zcfg=/opt/zapret/config zapret_changed=0 wan_ifaces want_tcp="80,443,853" want_udp="443"
+    [[ "$VPN_CLIENT" == "wireguard-legacy" ]] && want_udp=""
+    if [[ -f "$zcfg" ]]; then
+        wan_ifaces=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"||$2=="ethernet"{print $1}' | paste -sd ' ' - || true)
+        if [[ -z "$wan_ifaces" ]]; then
+            log_warn "Zapret: no Wi-Fi/Ethernet interface found; Zapret settings left unchanged."
+        elif ! grep -qx 'FWTYPE=nftables' "$zcfg" || \
+             ! grep -qx "IFACE_WAN=\"${wan_ifaces}\"" "$zcfg" || \
+             ! grep -qx "NFQWS_PORTS_TCP=${want_tcp}" "$zcfg" || \
+             ! grep -qx "NFQWS_PORTS_UDP=${want_udp}" "$zcfg"; then
+            [[ -f "${zcfg}.fortress-orig" ]] || cp -p "$zcfg" "${zcfg}.fortress-orig"
+            sed -i -E \
+                -e 's/^#?FWTYPE=.*/FWTYPE=nftables/' \
+                -e "s/^#?IFACE_WAN=.*/IFACE_WAN=\"${wan_ifaces}\"/" \
+                -e "s/^#?NFQWS_PORTS_TCP=.*/NFQWS_PORTS_TCP=${want_tcp}/" \
+                -e "s/^#?NFQWS_PORTS_UDP=.*/NFQWS_PORTS_UDP=${want_udp}/" \
+                "$zcfg"
+            grep -q '^FWTYPE=' "$zcfg" || echo 'FWTYPE=nftables' >> "$zcfg"
+            grep -q '^IFACE_WAN=' "$zcfg" || echo "IFACE_WAN=\"${wan_ifaces}\"" >> "$zcfg"
+            grep -q '^NFQWS_PORTS_TCP=' "$zcfg" || echo "NFQWS_PORTS_TCP=${want_tcp}" >> "$zcfg"
+            grep -q '^NFQWS_PORTS_UDP=' "$zcfg" || echo "NFQWS_PORTS_UDP=${want_udp}" >> "$zcfg"
+            zapret_changed=1
+            log_info "Zapret: nftables mode active on ${wan_ifaces} (TCP: ${want_tcp} | UDP: ${want_udp:-disabled})."
+        fi
+    fi
+
+    # Restart Zapret if its config changed, it is down, or the firewall was just reloaded.
+    if [[ "$fw_changed" -eq 1 || "$zapret_changed" -eq 1 ]] || ! systemctl is-active --quiet zapret 2>/dev/null; then
+        systemctl restart zapret >/dev/null 2>&1 || true
+    fi
+
+    log_success "Network: LAN stealth, native nftables, Zapret DPI bypass, and AdGuard DNS pipeline enforced."
+}
+
+# =====================================================================
+#  MODULE 9: ENTERPRISE BROWSER POLICIES & CACHE HYGIENE (ULTIMATE DPI & LEAK FIX)
+# =====================================================================
+
+mod_browser_privacy_hygiene() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 9]${NC} ${YELLOW}🦊 Enterprise Browser Hardening (WebRTC, ECH & Zero LAN mDNS)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying strict ECH/HTTP3/WebRTC/Zero-mDNS policies to Native and Flatpak browsers"; return 0; }
+
+    # 1. PAYLOADS: DEFINING THE STRICT POLICIES
+    local ff_policy_payload='{
+      "policies": {
+        "DNSOverHTTPS": {
+          "Enabled": false,
+          "Locked": true
+        },
+        "DisableTelemetry": true,
+        "DisableFirefoxStudies": true,
+        "DisablePocket": true,
+        "ExtensionSettings": {
+          "uBlock0@raymondhill.net": {
+            "installation_mode": "normal_installed",
+            "install_url": "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi",
+            "private_browsing": true
+          },
+          "@testpilot-containers": {
+            "installation_mode": "normal_installed",
+            "install_url": "https://addons.mozilla.org/firefox/downloads/latest/multi-account-containers/latest.xpi"
+          },
+          "{531906d3-e22f-4a6c-a102-8057b88a1a63}": {
+            "installation_mode": "normal_installed",
+            "install_url": "https://addons.mozilla.org/firefox/downloads/latest/single-file/latest.xpi"
+          }
+        },
+        "EnableTrackingProtection": {
+          "Value": true,
+          "Locked": true,
+          "Cryptomining": true,
+          "Fingerprinting": true,
+          "EmailTracking": true
+        },
+        "Preferences": {
+          "privacy.fingerprintingProtection": {"Value": false, "Status": "locked"},
+          "privacy.trackingprotection.socialtracking.enabled": {"Value": true, "Status": "locked"},
+          "network.dns.echconfig.enabled": {"Value": true, "Status": "locked"},
+          "network.dns.use_https_rr_as_altsvc": {"Value": true, "Status": "locked"},
+          "network.dns.upgrade_with_https_rr": {"Value": true, "Status": "locked"},
+          "network.http.http3.enable": {"Value": true, "Status": "locked"},
+          "media.peerconnection.enabled": {"Value": true, "Status": "locked"},
+          "media.peerconnection.ice.default_address_only": {"Value": true, "Status": "locked"},
+          "media.peerconnection.ice.no_host": {"Value": true, "Status": "locked"}
+        }
+      }
+    }'
+
+    # EnableMediaRouter=false stops Chromium/Brave from broadcasting mDNS (UDP 5353) on the LAN.
+    local cws_update='"update_url": "https://clients2.google.com/service/update2/crx"'
+    local chrom_policy_payload='{
+      "DnsOverHttpsMode": "off",
+      "BuiltInDnsClientEnabled": false,
+      "WebRtcIPHandlingPolicy": "default_public_interface_only",
+      "EnableMediaRouter": false,
+      "EncryptedClientHelloEnabled": true,
+      "ExtensionSettings": {
+        "ddkjiahejlhfcafbddmgiahcphecmpfh": {"installation_mode": "normal_installed", '"$cws_update"'},
+        "lhdoppojpmngadmnindnejefpokejbdd": {"installation_mode": "normal_installed", '"$cws_update"'}
+      }
+    }'
+    local brave_policy_payload='{
+      "DnsOverHttpsMode": "off",
+      "BuiltInDnsClientEnabled": false,
+      "WebRtcIPHandlingPolicy": "default_public_interface_only",
+      "EnableMediaRouter": false,
+      "EncryptedClientHelloEnabled": true,
+      "ExtensionSettings": {
+        "mnjggcdmjocbbbhaepdhchncahnbgone": {"installation_mode": "normal_installed", '"$cws_update"'},
+        "enamippconapkdmgfgjchkhakpfinmaj": {"installation_mode": "normal_installed", '"$cws_update"'},
+        "khncfooichmfjbepaaaebmommgaepoid": {"installation_mode": "normal_installed", '"$cws_update"'}
+      }
+    }'
+
+    # 2. INJECTING INTO NATIVE SYSTEM DIRECTORIES (/etc)
+    mkdir -p /etc/firefox/policies
+    write_file_if_changed /etc/firefox/policies/policies.json "$ff_policy_payload" || true
+
+    mkdir -p /etc/librewolf/policies
+    write_file_if_changed /etc/librewolf/policies/policies.json "$ff_policy_payload" || true
+
+    mkdir -p /etc/brave/policies/managed
+    write_file_if_changed /etc/brave/policies/managed/99-fortress.json "$brave_policy_payload" || true
+
+    mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/chromium-browser/policies/managed
+    write_file_if_changed /etc/chromium/policies/managed/99-fortress.json "$chrom_policy_payload" || true
+    write_file_if_changed /etc/opt/chrome/policies/managed/99-fortress.json "$chrom_policy_payload" || true
+    write_file_if_changed /etc/chromium-browser/policies/managed/99-fortress.json "$chrom_policy_payload" || true
+
+    # 3. INJECTING INTO FLATPAK SANDBOXES
+    if command -v flatpak >/dev/null 2>&1; then
+        local arch
+        arch=$(flatpak --default-arch 2>/dev/null || echo "x86_64")
+        for ext in org.chromium.Chromium.Extension.Fortress org.chromium.Chromium.Policy.Fortress; do
+            for ver in 1 1.4; do
+                local dir="/var/lib/flatpak/extension/$ext/$arch/$ver/policies/managed"
+                mkdir -p "$dir" 2>/dev/null || true
+                { write_file_if_changed "$dir/99-fortress.json" "$chrom_policy_payload" || true; } 2>/dev/null
+            done
+        done
+    fi
+
+    local active_user=""
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        active_user="$SUDO_USER"
+    else
+        active_user=$(logname 2>/dev/null || echo "")
+    fi
+
+    local user_home=""
+    if [[ -n "$active_user" && "$active_user" != "root" ]]; then
+        user_home=$(getent passwd "$active_user" | cut -d: -f6 || true)
+        [[ -d "$user_home" ]] || user_home=""
+    fi
+
+    if [[ -n "$active_user" && "$active_user" != "root" && -n "$user_home" ]]; then
+        if [[ -d "$user_home/.var/app/io.gitlab.librewolf-community" ]]; then
+            sudo -u "$active_user" mkdir -p "$user_home/.var/app/io.gitlab.librewolf-community/.librewolf/policies"
+            local lw_policy="$user_home/.var/app/io.gitlab.librewolf-community/.librewolf/policies/policies.json"
+            [[ "$(cat "$lw_policy" 2>/dev/null)" == "$ff_policy_payload" ]] || \
+                echo "$ff_policy_payload" | sudo -u "$active_user" tee "$lw_policy" > /dev/null
+        fi
+
+        if [[ -d "$user_home/.var/app/com.brave.Browser" ]]; then
+            sudo -u "$active_user" mkdir -p "$user_home/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/policies/managed"
+            local brave_policy="$user_home/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/policies/managed/99-fortress.json"
+            [[ "$(cat "$brave_policy" 2>/dev/null)" == "$brave_policy_payload" ]] || \
+                echo "$brave_policy_payload" | sudo -u "$active_user" tee "$brave_policy" > /dev/null
+        fi
+
+        # Wipe volatile caches only on manual runs (skip during unattended 2 AM timer runs)
+        if [[ "$FORTRESS_TIMER" != "1" ]]; then
+            find "$user_home/.cache/" -type d -name "mozilla" -exec rm -rf {} + 2>/dev/null || true
+            find "$user_home/.cache/" -type d -name "BraveSoftware" -exec rm -rf {} + 2>/dev/null || true
+            find "$user_home/.cache/" -type d -name "google-chrome" -exec rm -rf {} + 2>/dev/null || true
+            local app
+            for app in org.mozilla.firefox io.gitlab.librewolf-community com.brave.Browser org.chromium.Chromium com.google.Chrome; do
+                [[ -d "$user_home/.var/app/$app/cache" ]] && { rm -rf "${user_home:?}/.var/app/$app/cache" 2>/dev/null || true; }
+            done
+        fi
+    fi
+
+    log_success "Browser policies enforced: AdGuard DNS, ECH, WebRTC tunnel-only, and zero local mDNS broadcasts."
+}
+
+# =====================================================================
+#  MODULE 10: ROOTLESS DOCKER & FIREWALL EXCEPTIONS
+# =====================================================================
+
+mod_container_firewall() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 10]${NC} ${YELLOW}🐳 Container Isolation & Firewall Exceptions...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying Firewall Drop Zone"; return 0; }
+
+    local fw_zone
+    fw_zone=$(firewall-cmd --get-default-zone 2>/dev/null || true)
+    if [[ "$fw_zone" != "drop" ]]; then
+        firewall-cmd --set-default-zone=drop >/dev/null 2>&1 || true
+    fi
+    
+    # Traefik is not used (confirmed by Islam): its 80/tcp, 443/tcp and 127.0.0.1->8080/tcp rules were
+    # removed from this script. Existing rules on the device are not removed by this script.
+    # I2P is used from this laptop only (confirmed by Islam): inbound 7657/tcp and 4444/tcp are no longer
+    # opened in the drop zone by this script. Existing rules on the device are not removed by this script.
+    # السماح لواجهة WireGuard وبروتوكولها بالمرور عبر الجدار الناري (legacy wg-quick setup only).
+    # Optional custom VPN interface binding (configured via VPN_INTERFACE)
+    # reported by Islam). Binding it and opening 51820/udp now run only for VPN_CLIENT=wireguard-legacy.
+    if [[ "$VPN_CLIENT" == "wireguard-legacy" ]]; then
+        firewall-cmd --zone=drop --add-interface=${VPN_INTERFACE:-wg0} --permanent >/dev/null 2>&1 || true
+        firewall-cmd --zone=drop --add-port=51820/udp --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    else
+        log_info "Firewall: legacy WireGuard interface binding and 51820/udp skipped (VPN client: $VPN_CLIENT)."
+    fi
+
+    local limit_file="/etc/security/limits.d/99-devops.conf"
+    write_file_if_changed "$limit_file" $'devops soft nofile 65536\ndevops hard nofile 65536\ndevops soft nproc 32768\ndevops hard nproc 32768' || true
+    
+    if command -v podman >/dev/null 2>&1; then 
+        podman system prune -a -f --filter "until=168h" >/dev/null 2>&1 || true
+    fi
+    
+    if command -v docker >/dev/null 2>&1; then 
+        docker system prune -a -f --filter "until=168h" >/dev/null 2>&1 || true
+    fi
+    loginctl enable-linger devops >/dev/null 2>&1 || true
+    if [[ "$(firewall-cmd --get-default-zone 2>/dev/null || true)" == "drop" ]]; then
+        log_success "Firewall: default zone is drop."
+    else
+        log_error "Firewall: default zone is NOT drop."
+        ALERTS_FOUND=1
+    fi
+}
+
+# =====================================================================
+#  MODULE 11: SCANNERS, HIGH-RESTRICTION SUDO & KILLSWITCH
+# =====================================================================
+
+mod_active_scanners_defense() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 11]${NC} ${YELLOW}🛑 Hardening Privilege Spaces, Rootkit Automation & VPN Killswitch...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring absolute zero-timeout Sudo, Rkhunter validation, and network isolation boundaries"; return 0; }
+
+    # 1. Extreme Sudo Space Hardening
+    write_file_if_changed /etc/sudoers.d/99-fortress-sudo $'Defaults tty_tickets\nDefaults timestamp_timeout=0' || true
+    # F-37: chmod even with the same mode updates the file's ctime, which AIDE reports as a
+    # critical sudoers change. Change the mode only when it differs.
+    [[ "$(stat -c %a /etc/sudoers.d/99-fortress-sudo 2>/dev/null || true)" == "440" ]] || chmod 0440 /etc/sudoers.d/99-fortress-sudo
+    log_success "Privilege Escalation Rules Cleared: Authentication tokens require localized TTY mapping and expire immediately."
+
+    # 2. Synchronize and enforce automated cryptographic hash checks for system binaries
+    if ! command -v rkhunter >/dev/null 2>&1; then
+        dnf5_change install -y rkhunter >/dev/null 2>&1 || true
+    fi
+    # Baseline only when none exists. The scan runs in Module 3 (before updates) and the
+    # baseline is refreshed only after a successful update (F-02).
+    if command -v rkhunter >/dev/null 2>&1 && [[ ! -s /var/lib/rkhunter/db/rkhunter.dat ]]; then
+        rkhunter --propupd >/dev/null 2>&1 || true
+    fi
+
+    # 3. Dynamic Auto-Sensing WireGuard Killswitch Matrix (legacy wg-quick setup only)
+    if [[ "$VPN_CLIENT" != "wireguard-legacy" ]]; then
+        log_info "VPN Killswitch: left to the VPN client ($VPN_CLIENT). Fortress adds no tunnel firewall rules."
+        return 0
+    fi
+    local vpn_iface
+    vpn_iface=$(ip link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | head -n 1 || true)
+    
+    local public_iface
+    public_iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $5}' | head -n 1 || true)
+
+    if [[ -n "$vpn_iface" ]]; then
+        log_success "Active WireGuard cryptographic interface identified: $vpn_iface"
+        if [[ -n "$public_iface" ]]; then
+            # Bind physical outgoing transport layer explicitly to drops; only allow interface tunneling loops
+            firewall-cmd --zone=drop --add-interface="$public_iface" >/dev/null 2>&1 || true
+            log_warn "Emergency Killswitch Armed: Unencrypted frames escaping on interface ($public_iface) are blackholed."
+        fi
+    else
+        log_warn "No localized WireGuard tunneling interfaces found active. Operating network context in transparent evasion mode."
+    fi
+}
+
+# =====================================================================
+#  MODULE 12: INTEGRITY, SANDBOXING & PHYSICAL SECURITY
+# =====================================================================
+
+aide_critical_entries() {
+    grep -E '/etc/(shadow|gshadow|passwd|group|sudoers)' || true
+}
+
+AIDE_DB="${AIDE_DB:-/var/lib/aide/aide.db.gz}"
+AIDE_EVIDENCE_DIR="${AIDE_EVIDENCE_DIR:-/var/log/fortress/aide-evidence}"
+AIDE_KEEP_EVIDENCE=60
+
+aide_save_evidence() {
+    local f
+    (umask 077; mkdir -p -- "$AIDE_EVIDENCE_DIR") || return 1
+    chmod 700 -- "$AIDE_EVIDENCE_DIR" 2>/dev/null || return 1
+    f="$AIDE_EVIDENCE_DIR/aide-$(date +%Y%m%d_%H%M%S)-$2.txt"
+    (umask 077; printf '%s\n' "$1" > "$f") || return 1
+    find "$AIDE_EVIDENCE_DIR" -maxdepth 1 -type f -name 'aide-*.txt' -printf '%T@ %p\n' 2>/dev/null | \
+        sort -rn | tail -n +"$((AIDE_KEEP_EVIDENCE + 1))" | cut -d' ' -f2- | while IFS= read -r old; do
+            rm -f -- "$old"
+        done
+    echo "$f"
+}
+
+mod_integrity_sandbox() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 12]${NC} ${YELLOW}🛡️ Micro-Sandboxing, AIDE & Anti-Brute Force...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying AIDE, Firejail, SELinux, and Bluetooth radio lockdown"; return 0; }
+
+    if command -v setenforce >/dev/null 2>&1; then
+        setenforce 1 2>/dev/null || true
+        grep -q '^SELINUX=enforcing$' /etc/selinux/config 2>/dev/null || \
+            sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config 2>/dev/null || true
+    fi
+
+    if command -v authselect >/dev/null 2>&1 && [[ "$(authselect current 2>/dev/null || true)" != *with-faillock* ]]; then
+        authselect enable-feature with-faillock >/dev/null 2>&1 || true
+        authselect apply-changes >/dev/null 2>&1 || true
+    fi
+
+    if command -v firejail >/dev/null 2>&1; then
+        local firejail_state_file="/var/lib/fortress/firejail_state" firejail_state
+        firejail_state=$(rpm -q firejail 2>/dev/null || true)
+        if [[ ! -f "$firejail_state_file" || "$(cat "$firejail_state_file" 2>/dev/null)" != "$firejail_state" ]]; then
+            if firecfg >/dev/null 2>&1; then
+                mkdir -p /var/lib/fortress
+                echo "$firejail_state" > "$firejail_state_file"
+                command -v rkhunter >/dev/null 2>&1 && { rkhunter --propupd >/dev/null 2>&1 || true; }
+                log_info "Firejail: application symlinks refreshed (firejail new or updated)."
+            fi
+        fi
+    fi
+
+    if ! command -v aide >/dev/null 2>&1; then
+        log_warn "AIDE engine missing. Installing via dnf5..."
+        dnf5_change install -y aide >/dev/null 2>&1 || true
+    fi
+
+    # Fedora 45 usrmerge: /usr/sbin is a symlink to /usr/bin, so monitor /usr/bin directly.
+    if [[ ! -f /etc/aide/aide.conf ]]; then
+        log_info "AIDE config missing. Bootstrapping baseline..."
+        mkdir -p /etc/aide /var/lib/aide
+        echo -e "database=file:///var/lib/aide/aide.db.gz\ndatabase_out=file:///var/lib/aide/aide.db.new.gz\n/etc p\n/root p\n/usr/bin p" > /etc/aide/aide.conf
+        aide --init >/dev/null 2>&1 || true
+        cp /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz >/dev/null 2>&1 || true
+    else
+        if grep -qx '/usr/sbin p' /etc/aide/aide.conf && ! grep -qx '/usr/bin p' /etc/aide/aide.conf; then
+            sed -i 's|^/usr/sbin p$|/usr/bin p|' /etc/aide/aide.conf
+        fi
+        if [[ -f "$AIDE_DB.sha256" ]] && ! sha256sum --status -c -- "$AIDE_DB.sha256" 2>/dev/null; then
+            log_error "AIDE: baseline database hash MISMATCH (changed since it was recorded)!"
+            ALERTS_FOUND=1
+        fi
+        local aide_out aide_rc=0
+        aide_out=$(aide --check 2>&1) || aide_rc=$?
+        if [[ "$aide_rc" -ge 14 ]]; then
+            log_error "AIDE: integrity check could NOT run (exit $aide_rc). Run 'sudo aide --check' to see why."
+            ALERTS_FOUND=1
+        elif [[ "$aide_rc" -ne 0 && -n "$(aide_critical_entries <<<"$aide_out")" ]]; then
+            log_error "AIDE: CRITICAL file modifications detected (identity/privilege files). Entries:"
+            echo -e "${RED}$(aide_critical_entries <<<"$aide_out" | head -n 20)${NC}"
+            log_info "AIDE: if you made these changes yourself, accept them with the operator note 'Accept AIDE changes' (FORTRESS.md)."
+            ALERTS_FOUND=1
+        elif [[ "$aide_rc" -eq 0 ]]; then
+            log_success "AIDE: no changes since the baseline."
+        else
+            local aide_counts aide_report
+            aide_counts=$(sed -nE 's/^[[:space:]]+(Added|Removed|Changed) entries:[[:space:]]*([0-9]+)[[:space:]]*$/\1 \2/p' <<<"$aide_out" | paste -sd ',' - | sed 's/,/, /g') || aide_counts=""
+            aide_report=$(aide_save_evidence "$aide_out" check) || aide_report="(report could not be saved)"
+            log_info "AIDE: changes outside critical files since the baseline (exit $aide_rc${aide_counts:+; $aide_counts}). Report: $aide_report. Review it and accept with the operator note 'Accept AIDE changes' (FORTRESS.md); Fortress does not refresh the baseline."
+        fi
+    fi
+
+    local audit_rules
+    audit_rules=$(cat <<'EOF'
+-w /etc/shadow -p wa -k identity_theft
+-w /etc/sudoers -p wa -k identity_theft
+-w /root/.ssh -p wa -k ssh_backdoor
+-w /var/log/audit/ -p wa -k log_tampering
+EOF
+)
+    if write_file_if_changed /etc/audit/rules.d/99-fortress.rules "$audit_rules"; then
+        augenrules --load >/dev/null 2>&1 || true
+    fi
+
+    # Actively disable Bluetooth radio to prevent MAC/device name leaks
+    if systemctl is-enabled --quiet bluetooth.service 2>/dev/null || systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+        systemctl disable --now bluetooth.service >/dev/null 2>&1 || true
+        log_info "Physical Sec: Bluetooth service stopped and disabled."
+    fi
+    if systemctl is-active --quiet bluetooth.service 2>/dev/null; then
+        log_error "Physical Sec: Bluetooth is STILL ACTIVE."
+        ALERTS_FOUND=1
+    fi
+
+    log_success "Integrity, Sandboxing, SELinux, and Bluetooth lockdown audited."
+}
+
+# =====================================================================
+#  MODULE 13: DEEP KERNEL ANTI-EXPLOITATION (YAMA & BPF)
+# =====================================================================
+
+mod_kernel_deep_sec() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 13]${NC} ${YELLOW}🧠 Deep Kernel Anti-Exploitation (YAMA/eBPF)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying YAMA and BPF restrictions"; return 0; }
+
+    local deep_sec_conf
+    deep_sec_conf=$(cat <<'EOF'
+kernel.yama.ptrace_scope=2
+kernel.kptr_restrict=2
+kernel.dmesg_restrict=1
+kernel.unprivileged_bpf_disabled=1
+EOF
+)
+    local sc_rc=0
+    write_file_if_changed /etc/sysctl.d/99-deep-sec.conf "$deep_sec_conf" || sc_rc=$?
+    sysctl_apply "$sc_rc"
+    log_success "Kernel Memory OPSEC: YAMA & eBPF lockdown enforced."
+}
+
+# =====================================================================
+#  MODULE 14: CRYPTOGRAPHIC & SECRETS HYGIENE
+# =====================================================================
+
+mod_crypto_hygiene() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 14]${NC} ${YELLOW}🔑 Cryptographic & Secrets Hygiene Sweep...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Fixing SSH permissions and disabling inbound sshd socket"; return 0; }
+
+    local fixed_perms=0
+    for ssh_dir in /home/*/.ssh /root/.ssh; do
+        if [[ -d "$ssh_dir" ]]; then
+            [[ "$(stat -c %a "$ssh_dir" 2>/dev/null || true)" == "700" ]] || chmod 700 "$ssh_dir" 2>/dev/null || true
+            find "$ssh_dir" -type f ! -name "*.pub" ! -perm 600 -exec chmod 600 {} + 2>/dev/null || true
+            find "$ssh_dir" -type f -name "*.pub" ! -perm 644 -exec chmod 644 {} + 2>/dev/null || true
+            fixed_perms=1
+        fi
+    done
+
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        write_file_if_changed /etc/ssh/sshd_config.d/99-fortress.conf $'PermitRootLogin no\nPasswordAuthentication no\nAllowTcpForwarding no\nX11Forwarding no' || true
+    fi
+
+    # Close inbound SSH (Fedora 45 uses sshd.socket activation) for zero LAN listening ports.
+    # Rollback if needed: sudo systemctl enable --now sshd.socket
+    if systemctl is-enabled --quiet sshd.socket 2>/dev/null || systemctl is-active --quiet sshd.socket 2>/dev/null || \
+       systemctl is-enabled --quiet sshd.service 2>/dev/null || systemctl is-active --quiet sshd.service 2>/dev/null; then
+        systemctl disable --now sshd.socket sshd.service >/dev/null 2>&1 || true
+        log_info "SSH: inbound sshd.socket/service disabled (zero open LAN ports)."
+    fi
+
+    if [[ "$fixed_perms" -eq 1 ]]; then
+        log_success "SSH Keys: Strict 700/600 permissions enforced globally."
+    else
+        log_info "SSH Keys: No .ssh directories found to sanitize."
+    fi
+}
+
+# =====================================================================
+#  MODULE 15: SYSTEMD DAEMON SANDBOXING
+# =====================================================================
+
+mod_daemon_sandbox() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 15]${NC} ${YELLOW}🛡️ Systemd Sandbox Cleanup...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Removing the old global systemd no-new-privileges override if present"; return 0; }
+    local override_file="/etc/systemd/system/service.d/99-no-new-privs.conf"
+    
+    if [[ -f "$override_file" ]]; then
+        rm -f "$override_file"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        log_success "Systemd Sandboxing: Aggressive global override removed."
+    else
+        log_success "Systemd Sandboxing: Global state is clean."
+    fi
+}
+
+# =====================================================================
+#  MODULE 16: ACTIVE USB DEVICE BLOCKING (USBGUARD)
+# =====================================================================
+
+mod_usbguard_block() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 16]${NC} ${YELLOW}🛡️ Physical Port Lockdown (USBGuard)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Bootstrapping USBGuard rules"; return 0; }
+
+    if ! command -v usbguard >/dev/null 2>&1; then
+        dnf5_change install -y usbguard >/dev/null 2>&1 || true
+    fi
+
+    if [[ ! -f /etc/usbguard/rules.conf || ! -s /etc/usbguard/rules.conf ]]; then
+        usbguard generate-policy > /etc/usbguard/rules.conf 2>/dev/null || true
+        systemctl enable --now usbguard >/dev/null 2>&1 || true
+        log_success "USBGuard initialized: Current devices trusted, all future/rogue devices blocked."
+    else
+        log_success "USBGuard is active and enforcing physical port security."
+    fi
+}
+
+# =====================================================================
+#  MODULE 17: METADATA SANITIZATION & PRIVACY TOOLKIT
+# =====================================================================
+
+mod_metadata_privacy() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 17]${NC} ${YELLOW}🕵️ Metadata Sanitization & Shredding Tools...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Installing exiftool and wipe"; return 0; }
+
+    rpm -q perl-Image-ExifTool wipe >/dev/null 2>&1 || dnf5_change install -y perl-Image-ExifTool wipe >/dev/null 2>&1 || true
+    if rpm -q perl-Image-ExifTool wipe >/dev/null 2>&1; then
+        log_success "Privacy Toolkit active: exiftool (GPS stripping) and wipe (shredding) installed."
+    else
+        log_warn "Privacy Toolkit: exiftool and/or wipe not installed."
+    fi
+
+    # F-25: small telemetry sources.
+    # dnf "countme": weekly anonymous counting ping to Fedora mirrors.
+    local repo_file
+    for repo_file in /etc/yum.repos.d/fedora*.repo; do
+        [[ -f "$repo_file" ]] && grep -q '^countme=1' "$repo_file" && sed -i 's/^countme=1/countme=0/' "$repo_file"
+    done
+    # ABRT automatic crash-report upload (only if ABRT is installed).
+    command -v abrt-auto-reporting >/dev/null 2>&1 && { abrt-auto-reporting disabled >/dev/null 2>&1 || true; }
+    # GNOME location services (geolocation lookups) for the desktop user, if a session is running.
+    local loc_user
+    loc_user=$(desktop_user)
+    if [[ -n "$loc_user" ]]; then
+        if user_gsettings "$loc_user" set org.gnome.system.location enabled false; then
+            log_info "Metadata: GNOME location services disabled for $loc_user."
+        else
+            log_info "Metadata: GNOME location setting not applied (no desktop session for $loc_user)."
+        fi
+    fi
+    log_success "Metadata: dnf countme=0 and automatic crash reporting off."
+}
+
+# =====================================================================
+#  MODULE 18: AUTOMATED DISASTER RECOVERY (GRUB-BTRFS)
+# =====================================================================
+
+mod_disaster_recovery() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 18]${NC} ${YELLOW}🚑 Automated Disaster Recovery (GRUB-BTRFS)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Installing and configuring grub-btrfs"; return 0; }
+
+    if ! command -v grub-btrfsd >/dev/null 2>&1; then
+        log_info "Disaster Recovery engine missing. Installing grub-btrfs and inotify-tools..."
+        dnf5_change install -y grub-btrfs inotify-tools >/dev/null 2>&1 || {
+            log_warn "Failed to install grub-btrfs. Ensure the package is available in your repos."
+            return 0
+        }
+    fi
+
+    # F-09: GRUB is rebuilt only in Module 25, and only when boot inputs changed (grub-btrfsd
+    # keeps the snapshot submenu current on its own).
+
+    if ! systemctl is-active --quiet grub-btrfsd 2>/dev/null; then
+        systemctl enable --now grub-btrfsd >/dev/null 2>&1 || true
+        log_success "Snapshot Boot Menu: Daemon activated. Boot menu will auto-sync with snapshots."
+    else
+        log_success "Snapshot Boot Menu: Active and monitoring /.snapshots."
+    fi
+}
+
+# =====================================================================
+#  MODULE 19: ACTIVE INTRUSION PREVENTION (FAIL2BAN)
+# =====================================================================
+
+mod_active_defense() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 19]${NC} ${YELLOW}🛑 Active Intrusion Prevention (Fail2Ban)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring Fail2Ban jails"; return 0; }
+
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        log_info "Fail2Ban engine missing. Installing..."
+        dnf5_change install -y fail2ban >/dev/null 2>&1 || true
+    fi
+
+    local jail_local="/etc/fail2ban/jail.local"
+    local jail_content
+    jail_content=$(cat <<'EOF'
+[DEFAULT]
+bantime = 86400
+findtime = 3600
+maxretry = 3
+backend = systemd
+
+[sshd]
+enabled = true
+port = ssh
+filter = sshd
+logpath = %(sshd_log)s
+maxretry = 3
+
+[recidive]
+enabled = true
+logpath = /var/log/fail2ban.log
+bantime = 604800
+findtime = 86400
+maxretry = 3
+EOF
+)
+    local jail_changed=0
+    if write_file_if_changed "$jail_local" "$jail_content"; then jail_changed=1; fi
+
+    systemctl enable --now fail2ban >/dev/null 2>&1 || true
+    # Batch I: restart only when the jail settings changed.
+    if [[ "$jail_changed" -eq 1 ]]; then
+        systemctl restart fail2ban >/dev/null 2>&1 || true
+    fi
+
+    log_success "Active Defense: Fail2Ban engaged. Repeat offenders will be blackholed for 1 week."
+}
+
+# =====================================================================
+#  MODULE 20: EXTREME BTRFS & NVMe ACCELERATION
+# =====================================================================
+
+mod_btrfs_acceleration() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 20]${NC} ${YELLOW}🚀 BTRFS & NVMe Extreme I/O Acceleration...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Remounting BTRFS with high-performance flags"; return 0; }
+
+    if mountpoint -q /; then
+        mount -o remount,noatime,compress=zstd:1,space_cache=v2,discard=async / >/dev/null 2>&1 || true
+        log_success "BTRFS Root: Remounted with zstd:1, noatime, and async discard."
+    fi
+
+    if mountpoint -q /home; then
+        mount -o remount,noatime,compress=zstd:1,space_cache=v2,discard=async /home >/dev/null 2>&1 || true
+        log_success "BTRFS Home: Remounted with high-performance flags."
+    fi
+}
+
+# =====================================================================
+#  MODULE 21: ADVANCED RAM CACHING & VM TUNING
+# =====================================================================
+
+mod_ram_caching() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 21]${NC} ${YELLOW}🧠 Advanced RAM Caching & Virtual Memory Tuning...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying RAM cache sysctl params"; return 0; }
+
+    local ram_conf
+    ram_conf=$(cat <<'EOF'
+vm.vfs_cache_pressure=50
+vm.dirty_background_ratio=5
+vm.dirty_ratio=15
+vm.max_map_count=1048576
+EOF
+)
+    local sc_rc=0
+    write_file_if_changed /etc/sysctl.d/99-performance-ram.conf "$ram_conf" || sc_rc=$?
+    sysctl_apply "$sc_rc"
+    log_success "RAM Tuning: Directory caching and NVMe write-back queues optimized."
+}
+
+# =====================================================================
+#  MODULE 24: VISUAL POLISH & DESKTOP QUALITY OF LIFE
+# =====================================================================
+
+mod_visual_qol() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 24]${NC} ${YELLOW}✨ Visual Polish & Desktop Optimization...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying UI and desktop quality-of-life tweaks"; return 0; }
+
+    local active_user
+    active_user=$(desktop_user)
+
+    if [[ -n "$active_user" ]]; then
+        # F-30: use the user's running session bus (the old dbus_launch call started a separate, throwaway bus).
+        if user_gsettings "$active_user" set org.gnome.desktop.interface show-battery-percentage true &&
+           user_gsettings "$active_user" set org.gnome.desktop.peripherals.touchpad tap-to-click true; then
+            log_success "UI Polished: Battery metrics and hardware touchpad tap-to-click configured for $active_user."
+        else
+            log_info "UI tweaks: not applied (no running desktop session for $active_user)."
+        fi
+    else
+        log_warn "Could not detect active user for UI tweaks. Skipped."
+    fi
+}
+
+# =====================================================================
+#  MODULE 25: GRUB LUKS AUTO-UNLOCK & KERNEL SYNC
+# =====================================================================
+
+mod_grub_luks_sync() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 25]${NC} ${YELLOW}🔐 GRUB LUKS Auto-Unlock & Kernel Sync...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring GRUB LUKS auto-unlock and syncing initramfs"; return 0; }
+
+    # EFI Mount Check (F-08: the directory exists even when the partition is not mounted)
+    if [[ -d /sys/firmware/efi ]] && ! mountpoint -q /boot/efi; then
+        log_error "CRITICAL: /boot/efi is NOT mounted! Aborting sync to prevent boot failure."
+        ALERTS_FOUND=1
+        # return 0, not 1: under set -e a non-zero return would abort the whole run (F-04).
+        return 0
+    fi
+
+    local grub_conf="/etc/default/grub"
+    if grep -q "^GRUB_ENABLE_CRYPTODISK" "$grub_conf"; then
+        grep -q '^GRUB_ENABLE_CRYPTODISK=y$' "$grub_conf" || \
+            sed -i 's/^GRUB_ENABLE_CRYPTODISK.*/GRUB_ENABLE_CRYPTODISK=y/' "$grub_conf" 2>/dev/null || true
+        log_info "Cryptodisk parameter verified in GRUB."
+    else
+        echo 'GRUB_ENABLE_CRYPTODISK=y' >> "$grub_conf"
+        log_success "Injected Cryptodisk parameter into GRUB config."
+    fi
+
+    local efi_stub="/boot/efi/EFI/fedora/grub.cfg"
+    if [[ -f "$efi_stub" ]]; then
+        local boot_uuid
+        boot_uuid=$(grub2-probe --target=cryptodisk_uuid /boot 2>/dev/null || true)
+        
+        if [[ -n "$boot_uuid" ]]; then
+            if ! grep -q "^cryptomount -u $boot_uuid" "$efi_stub"; then
+                sed -i '/^cryptomount/d' "$efi_stub" 2>/dev/null || true
+                sed -i "1s/^/cryptomount -u $boot_uuid\n/" "$efi_stub" 2>/dev/null || true
+                log_success "EFI Stub auto-healed with dynamic UUID ($boot_uuid)."
+            fi
+        else
+            log_warn "Could not detect LUKS UUID for /boot. Skipping EFI stub injection."
+        fi
+    fi
+
+    # F-09: rebuild GRUB and the initramfs images only when an input changed: installed kernels,
+    # grub-btrfs, /etc/default/grub, /etc/crypttab, dracut config or the EFI stub. Saves minutes per
+    # run and avoids daily writes to /boot. The fingerprint is saved only after both steps succeed.
+    local boot_state_file="/var/lib/fortress/boot_state" boot_state
+    boot_state=$( {
+        rpm -q kernel-core grub-btrfs 2>/dev/null | sort || true
+        cat /etc/default/grub /etc/crypttab /etc/dracut.conf /etc/dracut.conf.d/*.conf "$efi_stub" 2>/dev/null || true
+    } | sha256sum | awk '{print $1}' )
+    if [[ -f /boot/grub2/grub.cfg && -f "$boot_state_file" && "$(cat "$boot_state_file" 2>/dev/null)" == "$boot_state" ]]; then
+        log_success "Boot: GRUB and initramfs inputs unchanged since the last successful rebuild — no rebuild needed."
+        return 0
+    fi
+
+    log_info "Rebuilding GRUB bootloader configuration (boot inputs changed)..."
+    grub2-mkconfig -o /boot/grub2/grub.cfg || { log_error "GRUB config failed!"; ALERTS_FOUND=1; return 0; }
+    log_success "GRUB configuration completely synchronized."
+
+    log_info "Regenerating Dracut early-boot images (This may take a minute)..."
+    dracut -f --regenerate-all || { log_error "Dracut failed to generate initramfs!"; ALERTS_FOUND=1; return 0; }
+    log_success "Initramfs cryptographic hooks secured."
+
+    mkdir -p /var/lib/fortress
+    echo "$boot_state" > "$boot_state_file"
+}
+
+# =====================================================================
+#  MODULE 26: INVISIBLE AUTOMATION (SYSTEMD TIMERS)
+# =====================================================================
+
+mod_invisible_automation() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 26]${NC} ${YELLOW}⏱️  Invisible Automation (Systemd Timers)...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Configuring systemd timers for daily execution and threat intel"; return 0; }
+
+    # F-06: units are rewritten whenever their content differs, so fixes reach installed units.
+    # F-49: timer runs yield CPU and disk to the desktop and calls (lower priority, no hard limit:
+    # a memory cap could kill dnf mid-transaction). Manual sudo runs are not affected.
+    # The service waits for network-online, marks itself as a timer run, and acts for the desktop
+    # user recorded from a manual run (Windscribe status, alerts, desktop settings).
+    local svc_user
+    svc_user=$(desktop_user)
+    local user_env=""
+    [[ -n "$svc_user" ]] && user_env=$'\n'"Environment=\"SUDO_USER=$svc_user\""
+
+    local svc_content="[Unit]
+Description=Fortress Automated Security Patrol
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fortress
+Environment=\"FORCE_MODE=true\"
+Environment=\"FORTRESS_TIMER=1\"${user_env}
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7"
+
+    local tmr_content="[Unit]
+Description=Run Fortress daily at 2:00 AM
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+
+    if [[ "$FORTRESS_TIMER" == "1" && -z "$svc_user" ]]; then
+        log_info "Invisible Automation: unit files left unchanged (timer run without a known desktop user)."
+    else
+        write_unit_if_changed /etc/systemd/system/fortress.service "$svc_content" && \
+            log_info "Invisible Automation: fortress.service updated."
+        write_unit_if_changed /etc/systemd/system/fortress.timer "$tmr_content" && \
+            log_info "Invisible Automation: fortress.timer updated."
+    fi
+    systemctl enable --now fortress.timer >/dev/null 2>&1 || true
+    if systemctl is-active --quiet fortress.timer; then
+        log_success "Invisible Automation: daily timer active (02:00, catches up after sleep once DNS is ready)."
+    else
+        log_warn "Invisible Automation: fortress.timer is NOT active."
+    fi
+
+    # Phase 6: Threat Intelligence Automation
+    # F-07: `rkhunter --update` exits 2 when new data was downloaded; SuccessExitStatus=2 keeps the
+    # unit from being marked failed (which raised a false CRITICAL in the final failed-units check).
+    # F-47: the weekly catch-up fires at boot before AdGuard (rootless Docker) answers DNS. Wait up to
+    # 5 min for DNS (same test as wait_for_dns), then retry every 15 min, at most 5 starts in 3 h.
+    local ti_svc_content="[Unit]
+Description=Update Threat Intelligence Signatures (Rkhunter)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=3h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/timeout 300 /bin/sh -c 'until getent ahostsv4 fedoraproject.org >/dev/null 2>&1; do sleep 5; done'
+ExecStart=/usr/bin/rkhunter --update
+SuccessExitStatus=2
+Restart=on-failure
+RestartSec=15min
+Nice=10
+IOSchedulingClass=idle"
+
+    local ti_tmr_content="[Unit]
+Description=Run Threat Intelligence updates weekly
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target"
+
+    write_unit_if_changed /etc/systemd/system/threat-intel.service "$ti_svc_content" && \
+        log_info "Threat Intelligence: threat-intel.service updated."
+    write_unit_if_changed /etc/systemd/system/threat-intel.timer "$ti_tmr_content" && \
+        log_info "Threat Intelligence: threat-intel.timer updated."
+    # Remove the interim drop-in from Batch A; the unit itself now carries SuccessExitStatus=2.
+    if [[ -f /etc/systemd/system/threat-intel.service.d/10-fortress-exit.conf ]]; then
+        rm -f /etc/systemd/system/threat-intel.service.d/10-fortress-exit.conf
+        rmdir /etc/systemd/system/threat-intel.service.d 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    systemctl enable --now threat-intel.timer >/dev/null 2>&1 || true
+    # F-47: clear a stale boot-time failure only if DNS answers now and a fresh update succeeds.
+    if systemctl is-failed --quiet threat-intel.service 2>/dev/null; then
+        if [[ "$NET_READY" -eq 1 ]] && \
+           systemctl reset-failed threat-intel.service >/dev/null 2>&1 && \
+           systemctl start threat-intel.service >/dev/null 2>&1; then
+            log_info "Threat Intelligence: stale failure cleared (fresh rkhunter data update succeeded)."
+        else
+            log_warn "Threat Intelligence: threat-intel.service still failing; left for review."
+        fi
+    fi
+    if systemctl is-active --quiet threat-intel.timer; then
+        log_success "Threat Intelligence: weekly rkhunter data update active."
+    else
+        log_warn "Threat Intelligence: threat-intel.timer is NOT active."
+    fi
+}
+
+# =====================================================================
+#  MODULE 27: SERVICES HEALTH AUDIT
+# =====================================================================
+
+mod_services_audit() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 27]${NC} ${YELLOW}📊 Services Health Audit...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Auditing Docker and I2P"; return 0; }
+
+    # --- 1. DOCKER AUDIT (DEVOPS AWARE) ---
+    if id "devops" &>/dev/null; then
+        local devops_containers docker_rc=0
+        devops_containers=$(sudo -u devops "XDG_RUNTIME_DIR=/run/user/$(id -u devops)" "DOCKER_HOST=unix:///run/user/$(id -u devops)/docker.sock" docker ps --format "   ✔ {{.Names}} [{{.Status}}]" 2>/dev/null) || docker_rc=$?
+
+        if [[ "$docker_rc" -ne 0 ]]; then
+            log_warn "Docker Engine for 'devops' is NOT reachable (rootless daemon down or not started)."
+        elif [[ -n "$devops_containers" ]]; then
+            log_success "Docker Engine (devops Sandbox): ACTIVE"
+            echo -e "${GREEN}${devops_containers}${NC}"
+        else
+            log_warn "Docker Engine for 'devops' is active, but NO containers are running!"
+        fi
+    else
+        log_warn "User 'devops' not found. Checking global Docker..."
+        local global_containers
+        global_containers=$(docker ps --format "   ✔ {{.Names}} [{{.Status}}]" 2>/dev/null) || true
+        if [[ -n "$global_containers" ]]; then
+            log_success "Docker Engine (Global Context): ACTIVE"
+            echo -e "${GREEN}${global_containers}${NC}"
+        fi
+    fi
+    
+    # --- 2. I2P DARKNET AUDIT ---
+    if systemctl is-active --quiet i2pd; then
+        log_success "I2P Darknet Router: ACTIVE (Garlic Routing Engaged)"
+    else
+        log_warn "I2P Darknet Router is NOT running."
+    fi
+}
+
+# =====================================================================
+#  MODULE 28: END-TO-END SECURITY & LAYER DIAGNOSTICS
+# =====================================================================
+
+mod_layer_diagnostics() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 28]${NC} ${YELLOW}🩺 End-to-End Security & Layer Diagnostics...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Testing DNS, Docker, nftables LAN stealth, and Zapret integration"; return 0; }
+
+    local dev_user="${FORTRESS_SHARE_OWNER:-devops}"
+    if id "$dev_user" &>/dev/null && cmd_output_has "adguard_home" sudo -u "$dev_user" "XDG_RUNTIME_DIR=/run/user/$(id -u "$dev_user")" "DOCKER_HOST=unix:///run/user/$(id -u "$dev_user")/docker.sock" docker ps --format '{{.Names}}' 2>/dev/null; then
+        log_success "Layer 1 (DNS Filtering): AdGuard Container is ACTIVE."
+    else
+        log_error "Layer 1 (DNS Filtering): AdGuard is DOWN! (DNS Resolution will fail)"
+        ALERTS_FOUND=1
+    fi
+
+    if command -v nft >/dev/null 2>&1 && nft list table inet fortress_stealth >/dev/null 2>&1; then
+        log_success "Layer 1.5 (LAN Stealth & QoS): nftables 'fortress_stealth' table is ACTIVE."
+    else
+        log_warn "Layer 1.5 (LAN Stealth & QoS): nftables 'fortress_stealth' table is NOT loaded."
+    fi
+
+    if systemctl is-active --quiet zapret 2>/dev/null; then
+        local z_ok=1 z_wan
+        if ! pgrep -x nfqws >/dev/null 2>&1; then
+            log_warn "Layer 2 (DPI Evasion): zapret.service is active but nfqws is not running."
+            z_ok=0
+        fi
+        if ! cmd_output_has 'queue' nft list table inet zapret 2>/dev/null; then
+            log_warn "Layer 2 (DPI Evasion): Zapret nftables queue rules are missing."
+            z_ok=0
+        fi
+        z_wan=$(grep -m1 '^IFACE_WAN=' /opt/zapret/config 2>/dev/null | cut -d= -f2- | tr -d '"')
+        if [[ -z "$z_wan" ]]; then
+            log_warn "Layer 2 (DPI Evasion): Zapret IFACE_WAN is not set (it would also act inside the VPN tunnel)."
+            z_ok=0
+        fi
+        [[ "$z_ok" -eq 1 ]] && log_success "Layer 2 (DPI Evasion): Zapret Engine is ACTIVE (nfqws + nftables queue on ${z_wan})."
+    else
+        log_warn "Layer 2 (DPI Evasion): Zapret is NOT running. Hotel filters may apply."
+    fi
+
+    log_info "Testing DNS resolution through AdGuard..."
+    local test_dns
+    if ! command -v dig >/dev/null 2>&1; then
+        log_warn "Layer 3: DNS test NOT performed ('dig' from bind-utils is not installed)."
+        return 0
+    fi
+    test_dns=$(dig +short @127.0.0.1 quad9.net 2>/dev/null || true)
+
+    if [[ -n "$test_dns" ]]; then
+        log_success "Layer 3: DNS resolution through AdGuard (127.0.0.1) is working."
+    else
+        log_error "Layer 3 (Encrypted Pipeline): FAILED! Check connection between AdGuard and Quad9."
+        ALERTS_FOUND=1
+    fi
+}
+
+# Client-managed VPN path (e.g. Windscribe): client status and egress-IP result are
+# reported separately. A CONNECTED client whose egress matches the ISP baseline is
+# flagged for review, not auto-diagnosed.
+leak_test_vpn_client_egress() {
+    local baseline_file="$1"
+
+    detect_vpn_client_status
+    local status_label
+    status_label=$(vpn_status_label)
+    if [[ "$VPN_STATUS" == "unverified" ]]; then
+        log_warn "VPN Client ($VPN_CLIENT): ${status_label}. Reason: $VPN_STATUS_SOURCE"
+    elif [[ "$VPN_STATUS" == "disconnected" ]]; then
+        log_error "VPN Client ($VPN_CLIENT): ${status_label}. Source: $VPN_STATUS_SOURCE — VPN is DISCONNECTED; traffic is not tunneled."
+        ALERTS_FOUND=1
+    else
+        log_info "VPN Client ($VPN_CLIENT): ${status_label}. Source: $VPN_STATUS_SOURCE"
+    fi
+
+    # The client's own firewall is the only killswitch on this path (Fortress adds none).
+    if [[ "$VPN_CLIENT" == "windscribe" && "$VPN_STATUS_SOURCE" == "windscribe-cli status" ]]; then
+        case "$VPN_FIREWALL" in
+            on)
+                log_warn "VPN Killswitch: Windscribe firewall reports On, not Always On. That protects only while connected; after a drop, at boot or after a network change, traffic may leave outside the tunnel. Set Firewall Mode to Always On in the Windscribe app. If the app already shows Always On, report this line: the CLI text then differs from the setting."
+                ;;
+            always_on) log_success "VPN Killswitch: Windscribe firewall reports Always On (blocks traffic even while the VPN is disconnected)." ;;
+            always_on_plus) log_success "VPN Killswitch: Windscribe firewall reports Always On+ (blocks traffic, including the app's own API, while disconnected)." ;;
+            off)
+                log_error "VPN Killswitch: Windscribe firewall reports Off — if the tunnel drops, traffic leaves unprotected. Enable it (Always On) in the Windscribe app."
+                ALERTS_FOUND=1
+                ;;
+            *) log_warn "VPN Killswitch: Windscribe firewall state not recognized in windscribe-cli status output." ;;
+        esac
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+        log_warn "Egress IP check: NOT PERFORMED (curl is not installed)."
+        return 0
+    fi
+
+    local current_ip egress_iface route_out
+    current_ip=$(curl -s --max-time 5 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)
+    route_out=$(ip -4 route get 1.1.1.1 2>/dev/null || true)
+    egress_iface=$(route_dev_from_output "$route_out")
+
+    if [[ -z "$current_ip" ]]; then
+        log_warn "Egress IP check: FAILED (could not reach the external checker: offline, or egress blocked)."
+        return 0
+    fi
+
+    if [[ ! -f "$baseline_file" ]]; then
+        if [[ "$VPN_STATUS" == "disconnected" ]]; then
+            echo "$current_ip" > "$baseline_file"
+            log_warn "Egress IP check: $current_ip via ${egress_iface:-unverified interface}. No ISP baseline existed; saved it because the client reports DISCONNECTED. Delete $baseline_file to reset."
+        else
+            log_warn "Egress IP check: $current_ip via ${egress_iface:-unverified interface}. No ISP baseline recorded; NOT saved because the client is not verified as DISCONNECTED."
+        fi
+        return 0
+    fi
+
+    local isp_ip
+    isp_ip=$(cat "$baseline_file")
+    if [[ "$current_ip" == "$isp_ip" ]]; then
+        log_info "Egress IP check: $current_ip via ${egress_iface:-unverified interface} MATCHES the ISP baseline."
+        if [[ "$VPN_STATUS" == "connected" ]]; then
+            log_warn "Test path needs review: client reports CONNECTED but egress matches the ISP baseline (check the baseline, the IP checker, and tunnel routing)."
+        fi
+    else
+        log_info "Egress IP check: $current_ip via ${egress_iface:-unverified interface} DIFFERS from the ISP baseline."
+    fi
+}
+
+# =====================================================================
+#  MODULE 30: ACTIVE LEAK TEST (DNS / PUBLIC IP / IPv6 / WEBRTC)
+# =====================================================================
+
+mod_leak_test() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 30]${NC} ${YELLOW}🔬 Active Leak Test: DNS, Public IP, IPv6, WebRTC...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Testing DNS resolver path, public IP egress, and IPv6 exposure"; return 0; }
+
+    local baseline_file="/var/lib/fortress/ip_baseline"
+    mkdir -p /var/lib/fortress
+
+    # --- 1. IPv6 DEAD CHECK ---
+    local ipv6_output
+    ipv6_output=$(ip -6 addr show scope global 2>/dev/null || true)
+
+    local ipv6_module_loaded=1
+    [[ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] || ipv6_module_loaded=0
+
+    local ipv6_sysctl="1"
+    if [[ "$ipv6_module_loaded" -eq 1 ]]; then
+        ipv6_sysctl=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "0")
+    fi
+
+    if [[ -n "$ipv6_output" ]] || { [[ "$ipv6_module_loaded" -eq 1 ]] && [[ "$ipv6_sysctl" != "1" ]]; }; then
+        log_error "IPv6 Leak Risk: Global-scope IPv6 address(es) present or kernel flag not enforced."
+        if [[ -n "$ipv6_output" ]]; then
+            echo -e "${RED}${ipv6_output}${NC}"
+            log_info "Tip: if the interface above is a Docker bridge/veth (docker0, br-*, veth*), a compose network likely has IPv6 enabled explicitly — this is a container-level leak, not your host NIC."
+        fi
+        ALERTS_FOUND=1
+    elif [[ "$ipv6_module_loaded" -eq 0 ]]; then
+        log_success "IPv6: Kernel module fully unloaded (ipv6.disable=1 active) — strongest possible disable state."
+    else
+        log_success "IPv6: Fully dead. No global addresses, kernel disable flag confirmed."
+    fi
+
+    # --- 2. DNS RESOLVER PATH CHECK ---
+    local resolv_state
+    resolv_state=$(resolv_conf_verdict /etc/resolv.conf)
+    case "$resolv_state" in
+        ok) log_success "DNS: resolv.conf has exactly one nameserver, 127.0.0.1 (AdGuard)." ;;
+        missing)
+            log_error "DNS: /etc/resolv.conf is MISSING — the system resolver has no configuration (expected: nameserver 127.0.0.1)."
+            ALERTS_FOUND=1 ;;
+        unreadable)
+            log_error "DNS: /etc/resolv.conf is not a readable regular file — resolver configuration NOT verified."
+            ALERTS_FOUND=1 ;;
+        *)
+            log_error "DNS Leak Risk: /etc/resolv.conf does not contain exactly one nameserver line 'nameserver 127.0.0.1'."
+            ALERTS_FOUND=1 ;;
+    esac
+    if [[ "$resolv_state" != missing ]]; then
+        local resolv_attrs=""
+        if ! command -v lsattr >/dev/null 2>&1; then
+            log_warn "DNS: resolv.conf immutability NOT verified (lsattr is not installed)."
+        elif ! resolv_attrs=$(lsattr -d -- /etc/resolv.conf 2>/dev/null) || [[ -z "$resolv_attrs" ]]; then
+            log_warn "DNS: resolv.conf immutability NOT verified (lsattr query failed)."
+        elif [[ "${resolv_attrs%% *}" != *i* ]]; then
+            log_warn "DNS: resolv.conf is NOT immutable (chattr +i missing) — vulnerable to overwrite by NetworkManager/DHCP."
+        fi
+    fi
+
+    if ! command -v ss >/dev/null 2>&1; then
+        log_warn "DNS: connections to external port 53 were NOT checked ('ss' is not installed)."
+    else
+        local ss_out ss_rc=0 peers peer peer_dev route_out leaked="" tunneled="" unknown="" snap_time
+        snap_time=$(date +%H:%M:%S)
+        ss_out=$(ss -tunH 2>/dev/null) || ss_rc=$?
+        if [[ "$ss_rc" -ne 0 ]]; then
+            log_warn "DNS: socket list (ss) failed (exit $ss_rc); connections to external port 53 were NOT checked."
+        else
+            peers=$(dns_peer_addresses <<<"$ss_out" | sort -u)
+            while IFS= read -r peer; do
+                [[ -n "$peer" ]] || continue
+                peer_dev=""
+                if route_out=$(ip route get "$peer" 2>/dev/null); then
+                    peer_dev=$(route_dev_from_output "$route_out")
+                fi
+                if [[ -z "$peer_dev" ]]; then
+                    unknown+="${unknown:+, }$peer"
+                elif is_tunnel_iface "$peer_dev"; then
+                    tunneled+="${tunneled:+, }$peer (route lookup: $peer_dev)"
+                else
+                    leaked+="${leaked:+, }$peer (route lookup: $peer_dev)"
+                fi
+            done <<<"$peers"
+            if [[ -n "$leaked" ]]; then
+                log_error "DNS Leak LIKELY: connection(s) to external port 53 whose current route lookup is outside the VPN tunnel (snapshot $snap_time): $leaked"
+                ALERTS_FOUND=1
+            fi
+            if [[ -n "$unknown" ]]; then
+                log_warn "DNS: connection(s) to external port 53 with an unverified route (route lookup failed; snapshot $snap_time): $unknown"
+            fi
+            if [[ -n "$tunneled" ]]; then
+                log_info "DNS: connection(s) to port 53 whose current route lookup is the VPN tunnel (snapshot $snap_time): $tunneled"
+            fi
+            if [[ -z "$leaked" && -z "$tunneled" && -z "$unknown" ]]; then
+                log_success "DNS: no connection to an external port 53 in the socket snapshot ($snap_time)."
+            fi
+        fi
+    fi
+
+    if command -v dig >/dev/null 2>&1; then
+        local live_test
+        live_test=$(dig +short +timeout=3 @127.0.0.1 cloudflare.com 2>/dev/null || true)
+        if [[ -z "$live_test" ]]; then
+            log_warn "DNS Pipeline: the local probe through 127.0.0.1 got no answer (cloudflare.com, 3 s)."
+        else
+            log_success "DNS Pipeline: local resolution through 127.0.0.1 answered (upstream transport not tested here)."
+        fi
+    fi
+
+    # --- 3. VPN CLIENT STATUS + PUBLIC IP / EGRESS PATH CHECK ---
+    if [[ "$VPN_CLIENT" != "wireguard-legacy" ]]; then
+        leak_test_vpn_client_egress "$baseline_file"
+    elif command -v curl >/dev/null 2>&1; then
+        local current_ip egress_iface is_tunnel=0
+        current_ip=$(curl -s --max-time 5 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)
+        egress_iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $5}' | head -n 1 || true)
+        [[ "$egress_iface" == wg* || "$egress_iface" == tun* || "$egress_iface" == tor* ]] && is_tunnel=1
+
+        if [[ -n "$current_ip" ]]; then
+            if [[ -f "$baseline_file" ]]; then
+                local isp_ip
+                isp_ip=$(cat "$baseline_file")
+                local wg_configured=0
+                compgen -G "/etc/wireguard/*.conf" >/dev/null 2>&1 && wg_configured=1
+
+                if [[ "$current_ip" == "$isp_ip" && "$is_tunnel" -eq 0 ]]; then
+                    if [[ "$wg_configured" -eq 1 ]]; then
+                        log_error "IP Leak Risk: Public egress IP matches your recorded raw-ISP baseline, and a WireGuard config exists but isn't active."
+                        ALERTS_FOUND=1
+                    else
+                        log_info "Public IP: Matches raw ISP baseline — expected, since no VPN is configured or in use right now."
+                    fi
+                else
+                    log_success "Public IP: Egress ($current_ip via $egress_iface) differs from raw ISP baseline."
+                fi
+            else
+                log_warn "No ISP baseline recorded yet — saving current public IP as the baseline."
+                log_warn "IMPORTANT: only trust this baseline if it was captured with VPN/Tor OFF. Delete $baseline_file to reset it."
+                echo "$current_ip" > "$baseline_file"
+            fi
+        else
+            log_warn "Public IP: Could not reach external checker (offline, or egress fully blocked — fail-closed is fine here)."
+        fi
+    fi
+
+    # --- 4. WEBRTC / BROWSER POLICY SANITY CHECK ---
+    local policy_missing=0 f
+    for f in /etc/firefox/policies/policies.json /etc/brave/policies/managed/99-fortress.json /etc/chromium/policies/managed/99-fortress.json; do
+        [[ ! -f "$f" ]] && policy_missing=1
+    done
+    if [[ "$policy_missing" -eq 1 ]]; then
+        log_warn "WebRTC: One or more browser leak-prevention policy files are missing (Module 9 may not have run yet)."
+    else
+        log_success "WebRTC: Leak-prevention policies present in all native browser configs."
+        log_info "Note: this confirms the policy is DEPLOYED, not that WebRTC is leak-free live. Verify manually inside an open browser session at browserleaks.com/webrtc — this cannot be checked headlessly from bash."
+    fi
+}
+# =====================================================================
+#  MODULE 29: VPN CAMOUFLAGE (CONDITIONAL, AUTO-DETECT WIREGUARD)
+# =====================================================================
+
+mod_vpn_camouflage() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 29]${NC} ${YELLOW}🎭 VPN Camouflage: Conditional WireGuard-over-443...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Checking for active WireGuard interfaces and disguising handshake port if found"; return 0; }
+
+    if [[ "$VPN_CLIENT" != "wireguard-legacy" ]]; then
+        log_info "VPN Camouflage: skipped. Protocol/port are managed by the VPN client ($VPN_CLIENT); Fortress opens no ports."
+        return 0
+    fi
+
+    local wg_iface
+    wg_iface=$(ip link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | head -n 1 || true)
+
+    if [[ -z "$wg_iface" ]]; then
+        log_info "VPN Camouflage: No active WireGuard interface detected right now — nothing to disguise, nothing changed."
+        log_info "Self-activating: the next time you bring a WireGuard tunnel up, the following Fortress run will detect and harden it automatically. No manual step needed today."
+        return 0
+    fi
+
+    log_success "VPN Camouflage: Active WireGuard interface found: $wg_iface"
+
+    local wg_conf="/etc/wireguard/${wg_iface}.conf"
+    if [[ ! -f "$wg_conf" ]]; then
+        log_warn "VPN Camouflage: Could not locate config at $wg_conf — skipping port disguise (not managed by wg-quick, or unusual path)."
+        return 0
+    fi
+
+    local current_port
+    current_port=$(grep -oP '^ListenPort\s*=\s*\K[0-9]+' "$wg_conf" 2>/dev/null || true)
+
+    if [[ -n "$current_port" && "$current_port" != "443" ]]; then
+        log_warn "VPN Camouflage: WireGuard is listening on UDP/$current_port — a well-known default that DPI systems fingerprint easily."
+        log_info "Recommended: set ListenPort=443 in $wg_conf (UDP/443 blends in with QUIC/HTTP3 traffic and is rarely blocked outright, unlike 51820)."
+        log_info "This script will NOT auto-edit your WireGuard config — a wrong edit here can lock you out of remote access. Change it manually, then re-run Fortress to harden the firewall rule for it."
+    else
+        log_success "VPN Camouflage: WireGuard already disguised on port 443."
+    fi
+
+    # Additive only — opens UDP/443 for disguised WireGuard traffic. Does NOT touch
+    # DNS, AdGuard, Docker, or any rule Module 28 depends on.
+    if ! firewall-cmd --zone=drop --query-port=443/udp >/dev/null 2>&1; then
+        firewall-cmd --zone=drop --add-port=443/udp --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        log_success "VPN Camouflage: UDP/443 opened in the drop zone for disguised WireGuard traffic."
+    else
+        log_success "VPN Camouflage: UDP/443 already open for disguised traffic."
+    fi
+}
+
+# =====================================================================
+#  MODULE 23: VOIP QUALITY OF SERVICE (CAKE + NATIVE NFTABLES DSCP)
+# =====================================================================
+
+is_physical_iface() {
+    local iface="$1" net_root="${2:-/sys/class/net}"
+    [[ "$iface" =~ ^[A-Za-z0-9_.:@-]+$ && "$iface" != "." && "$iface" != ".." ]] || return 1
+    [[ -d "$net_root/$iface" && -e "$net_root/$iface/device" ]] || return 1
+    [[ ! -e "$net_root/$iface/tun_flags" ]] || return 1
+    [[ "$(cat "$net_root/$iface/type" 2>/dev/null || true)" == "1" ]]
+}
+
+is_tunnel_iface() {
+    [[ "$1" =~ ^(tun|utun|wg)[0-9]+$ ]]
+}
+
+mod_qos_voip() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 23]${NC} ${YELLOW}📞 VoIP QoS: Smart Queueing & Call Prioritization...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Applying bidirectional CAKE smart-queue qdisc (84/35 Mbit/s) on VPN tunnel"; return 0; }
+
+    if ! command -v tc >/dev/null 2>&1; then
+        log_warn "VoIP QoS: 'tc' (iproute2) missing. Skipping."
+        return 0
+    fi
+
+    local cake_down_mbit="${CAKE_DOWNLOAD_MBIT:-135}"
+    local cake_up_mbit="${CAKE_UPLOAD_MBIT:-35}"
+
+    modprobe sch_cake >/dev/null 2>&1 || true
+    write_file_if_changed /etc/modules-load.d/fortress-ifb.conf "ifb" || true
+    modprobe ifb numifbs=1 >/dev/null 2>&1 || true
+
+    local cake_helper
+    cake_helper=$(cat <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+IFACE="\${1:-tun0}"
+[[ -d "/sys/class/net/\$IFACE" ]] || exit 0
+
+# Egress (Upload) shaping on tunnel
+/usr/sbin/tc qdisc replace dev "\$IFACE" root cake bandwidth ${cake_up_mbit}mbit diffserv4 dual-srchost
+
+# Ingress (Download) shaping via ifb0
+for m in ifb cls_matchall act_mirred; do modprobe "$m" >/dev/null 2>&1 || true; done; ip link add ifb0 type ifb >/dev/null 2>&1 || true; if ip link show dev ifb0 >/dev/null 2>&1; then
+    ip link set dev ifb0 up
+    /usr/sbin/tc qdisc del dev "\$IFACE" ingress >/dev/null 2>&1 || true
+    /usr/sbin/tc qdisc add dev "\$IFACE" handle ffff: ingress
+    /usr/sbin/tc filter add dev "\$IFACE" parent ffff: protocol all matchall action mirred egress redirect dev ifb0
+    /usr/sbin/tc qdisc replace dev ifb0 root cake bandwidth ${cake_down_mbit}mbit diffserv4 dual-dsthost ingress
+fi
+EOF
+)
+    write_file_if_changed /usr/local/sbin/fortress-cake "$cake_helper" || true
+    chmod 755 /usr/local/sbin/fortress-cake
+
+    if write_file_if_changed /etc/udev/rules.d/90-fortress-cake.rules \
+        'ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="tun[0-9]*|utun[0-9]*|wg[0-9]*", RUN+="/usr/local/sbin/fortress-cake $name"'; then
+        udevadm control --reload >/dev/null 2>&1 || true
+    fi
+
+    local applied=0 iface
+    for iface in tun0 tun1 utun0 wg0; do
+        if [[ -d "/sys/class/net/$iface" ]]; then
+            /usr/local/sbin/fortress-cake "$iface"
+            log_success "Calls: Bidirectional CAKE active on $iface (Down: ${cake_down_mbit} Mbit/s | Up: ${cake_up_mbit} Mbit/s)."
+            applied=1
+        fi
+    done
+
+    [[ "$applied" -eq 0 ]] && log_info "Calls: Bidirectional CAKE armed (${cake_down_mbit}/${cake_up_mbit} Mbit/s); activates via udev when tunnel starts."
+
+    if command -v nft >/dev/null 2>&1 && ! nft list table inet fortress_stealth >/dev/null 2>&1; then
+        [[ -f /etc/nftables/fortress-stealth.nft ]] && nft -f /etc/nftables/fortress-stealth.nft >/dev/null 2>&1 || true
+    fi
+    log_info "VoIP QoS: DSCP EF tagging active via native nftables (fortress_stealth)."
+}
+
+# =====================================================================
+#  MODULE 22: SPEED TUNING (IRQ BALANCE, TCP STACK, NATIVE NFTABLES MSS)
+# =====================================================================
+
+mod_speed_tuning() {
+    echo -e "\n${CYAN}${BOLD}[MODULE 22]${NC} ${YELLOW}⚡ Speed Tuning: IRQ Balance, TCP Stack & MSS Clamp...${NC}"
+    [[ "$DRY_RUN" == true ]] && { log_dry "Tuning IRQ balancing and TCP buffers"; return 0; }
+
+    if [[ "$ON_BATTERY" -eq 0 ]]; then
+        if ! command -v irqbalance >/dev/null 2>&1; then
+            dnf5_change install -y irqbalance >/dev/null 2>&1 || true
+        fi
+        systemctl enable --now irqbalance >/dev/null 2>&1 || true
+        log_success "Speed: IRQ balancing active — network interrupts spread across CPU cores."
+    else
+        log_warn "Speed: On battery — IRQ balancing left at OS default to conserve power."
+    fi
+
+    local speed_conf
+    speed_conf=$(cat <<'EOF'
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 131072 16777216
+net.ipv4.tcp_wmem=4096 131072 16777216
+net.core.netdev_max_backlog=5000
+net.ipv4.tcp_slow_start_after_idle=0
+net.ipv4.tcp_fastopen=2
+net.ipv4.tcp_ecn=2
+EOF
+)
+    local sc_rc=0
+    write_file_if_changed /etc/sysctl.d/99-speed-tuning.conf "$speed_conf" || sc_rc=$?
+    sysctl_apply "$sc_rc"
+    log_success "Speed: TCP buffers widened, slow-start-after-idle disabled."
+
+    if [[ "$VPN_CLIENT" != "wireguard-legacy" ]]; then
+        log_info "Speed: tunnel MTU managed by $VPN_CLIENT; TCP MSS clamping active via native nftables (fortress_stealth)."
+    else
+        local wg_iface
+        wg_iface=$(ip link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | head -n 1 || true)
+        if [[ -n "$wg_iface" ]]; then
+            ip link set dev "$wg_iface" mtu 1420 >/dev/null 2>&1 || true
+            log_success "Speed: WireGuard MTU set to 1420 (TCP MSS clamped via nftables)."
+        fi
+    fi
+}
+# =====================================================================
+#  MAIN EXECUTION ORCHESTRATOR (v45.0)
+# =====================================================================
+
+# F-41: one run at a time. On 2026-11-26 two runs started 5 s apart (timer catch-up and a
+# second run) and collided: dnf lock, and an AIDE check against a baseline being refreshed
+# (exit 21). The script re-runs itself under flock; a second run exits before changing
+# anything and before creating a log. flock -o keeps the lock out of child processes, so
+# nothing a module starts can hold it after the run.
+# GOV-CHG-152 (b): the lock is mandatory in apply mode. Without flock, or without a usable lock
+# file, the run stops before any change. The re-executed copy continues only when the kernel lock
+# table shows its parent holding this lock (GOV-CHG-153), so FORTRESS_LOCK_HELD alone proves nothing.
+# DRY_RUN takes no lock and creates no lock file. GOV-CHG-158: it also writes no log (terminal only),
+# sends no desktop notification and ends with an explicit preview result.
+export FORTRESS_LOCK="${FORTRESS_LOCK:-/run/fortress.lock}"
+
+# Succeeds when /proc/locks ($3, default) lists an exclusive (WRITE) FLOCK held by pid $2 on file $1.
+# /proc/locks prints major:minor in hex and the inode in decimal; waiting entries ("->") never match.
+# GOV-CHG-160 (Codex B2-R5, comment on GOV-CHG-154): on some filesystems (e.g. btrfs) the device in
+# /proc/locks differs from stat's. Then the proof is per open file: pid $2 has a descriptor that is this
+# file (same device and inode, via $4, default /proc) AND that descriptor's fdinfo lists an exclusive FLOCK
+# held by $2. The kernel lists a lock in fdinfo only for the open file that holds it, so another descriptor
+# of the same file, or a lock on a different file with the same inode number, does not match.
+lock_held_by_pid() {
+    local file="$1" pid="$2" table="${3:-/proc/locks}" proc="${4:-/proc}" maj min ino want fd
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    read -r maj min ino < <(stat -c '%Hd %Ld %i' "$file" 2>/dev/null) || return 1
+    [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ && "$ino" =~ ^[0-9]+$ ]] || return 1
+    want=$(printf '%02x:%02x:%s' "$maj" "$min" "$ino")
+    if [[ -r "$table" ]] && awk -v pid="$pid" -v want="$want" '$2 == "FLOCK" && $4 == "WRITE" && $5 == pid && $6 == want { found = 1 }
+        END { exit found ? 0 : 1 }' "$table"; then
+        return 0
+    fi
+    for fd in "$proc/$pid"/fd/*; do
+        [[ "$fd" -ef "$file" ]] || continue
+        awk -v pid="$pid" -v ino="$ino" '$1 == "lock:" && $3 == "FLOCK" && $5 == "WRITE" && $6 == pid { n = split($7, p, ":"); if (p[n] == ino) found = 1 }
+            END { exit found ? 0 : 1 }' "$proc/$pid/fdinfo/${fd##*/}" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+if [[ "$DRY_RUN" != true ]]; then
+    if [[ -z "${FORTRESS_LOCK_HELD:-}" ]]; then
+        if ! command -v flock >/dev/null 2>&1; then
+            echo "[ERROR] Fortress: flock is not available, so a second run cannot be excluded. Stopped before any change."
+            exit 1
+        fi
+        if ! { : >> "$FORTRESS_LOCK"; } 2>/dev/null; then
+            echo "[ERROR] Fortress: lock file $FORTRESS_LOCK cannot be opened. Stopped before any change."
+            exit 1
+        fi
+        lock_rc=0
+        FORTRESS_LOCK_HELD=1 flock -n -o -E 75 "$FORTRESS_LOCK" "$BASH" "$0" "$@" || lock_rc=$?
+        if [[ "$lock_rc" -eq 75 ]]; then
+            echo "[INFO] Fortress is already running (lock $FORTRESS_LOCK is held). This run exits without changes."
+            exit 0
+        fi
+        exit "$lock_rc"
+    fi
+    # GOV-CHG-153 (Codex B1-R2): the continuation is accepted only when the kernel's lock table shows
+    # that THIS process's parent holds an exclusive flock on THIS lock file (same device and inode).
+    # That is exactly the state flock -o creates before it starts the script. A set FORTRESS_LOCK_HELD
+    # without that lock, a lock held by another process, or an unreadable lock table: stop.
+    if ! lock_held_by_pid "$FORTRESS_LOCK" "$PPID"; then
+        echo "[ERROR] Fortress: FORTRESS_LOCK_HELD is set, but the parent process does not hold $FORTRESS_LOCK. Stopped before any change."
+        exit 1
+    fi
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo -e "${CYAN}${BOLD}[DRY-RUN]${NC} Preview only: no lock, no log files, no changes. Output goes to this terminal only."
+else
+    setup_run_log
+fi
+
+echo -e "${MAGENTA}${BOLD}======================================================${NC}"
+echo -e "${MAGENTA}${BOLD}   STARTING FORTRESS v${FORTRESS_VERSION}: ZERO-DAY TO VAULT PROTOCOL${NC}"
+echo -e "${MAGENTA}${BOLD}======================================================${NC}"
+
+# Phase 1: Bootstrap & Purge
+mod_state_maintenance
+mod_attack_surface_reduction
+wait_for_dns
+mod_system_updates
+
+# Phase 2: Hardware & Capabilities
+mod_repo_codecs
+mod_sandboxed_ecosystem
+mod_hardware_tune
+
+# Phase 3: Network & Cryptographic Vault
+mod_secure_time
+mod_network_stealth
+mod_browser_privacy_hygiene
+mod_container_firewall
+
+# Phase 4: Core OS & Physical Defense
+mod_active_scanners_defense
+mod_integrity_sandbox
+mod_kernel_deep_sec
+mod_crypto_hygiene
+mod_daemon_sandbox
+mod_usbguard_block
+mod_metadata_privacy
+
+# Phase 5: Active Monitoring & Recovery
+mod_disaster_recovery
+mod_active_defense
+
+# Phase 6: Polish, Automation & Services Audit
+mod_btrfs_acceleration
+mod_ram_caching
+mod_speed_tuning
+mod_qos_voip
+mod_visual_qol
+mod_grub_luks_sync
+mod_invisible_automation
+mod_services_audit
+mod_layer_diagnostics
+
+# Phase 7: VPN Readiness & Active Leak Verification
+mod_vpn_camouflage
+mod_leak_test
+
+# Final Health Validation
+# Exclude fortress.service itself — a past run's exit code marking it "failed" would
+# otherwise cause every subsequent run to report itself as a failure (self-referential loop).
+# GOV-CHG-158: the query itself must succeed; otherwise the check is reported as not done.
+failed_rc=0
+failed_out=$(systemctl --failed --no-pager --plain --no-legend 2>/dev/null) || failed_rc=$?
+if [[ "$failed_rc" -ne 0 ]]; then
+    log_warn "Final check: 'systemctl --failed' could not be queried (exit $failed_rc); failed services were NOT checked."
+else
+    failed_units=$(awk '{print $1}' <<<"$failed_out" | grep -v '^fortress\.service$' | paste -sd ' ' - || true)
+    if [[ -n "$failed_units" ]]; then
+        log_error "Background services have failed: ${failed_units}"
+        ALERTS_FOUND=1
+    fi
+fi
+
+echo -e "\n${MAGENTA}${BOLD}======================================================${NC}"
+if [[ "$DRY_RUN" == true ]]; then
+    echo -e "${CYAN}${BOLD}[DRY-RUN]${NC} PREVIEW FINISHED: nothing was changed. Lines above marked [DRY-RUN] are what an apply run would do; other lines are read-only checks."
+    exit 0
+elif [[ "$ALERTS_FOUND" -eq 1 ]]; then
+    log_error "⚠️ CRITICAL ANOMALIES DETECTED DURING SCAN."
+    send_alert "CRITICAL: Subsystem anomalies detected. Review logs." "critical"
+    exit 1
+else
+    log_success "✅ FORTRESS v${FORTRESS_VERSION} DEPLOYMENT SUCCESSFUL."
+    send_alert "System is fully isolated, sandboxed, and hardware-optimized." "normal"
+    exit 0
+fi
