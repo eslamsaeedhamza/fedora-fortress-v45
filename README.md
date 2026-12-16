@@ -13,3 +13,6 @@ Always inspect behavior before applying changes on a system:
 
 ```bash
 sudo DRY_RUN=true ./fortress
+
+Vision
+Evolving this software architecture into a low-maintenance, plug-and-play appliance concept for homes, schools, small businesses, and traveling professionals seeking clean, protected connectivity without recurring subscription fees.
