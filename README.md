@@ -8,10 +8,13 @@ Self-healing workstation hardening, network stealth, DNS filtering, bidirectiona
 - **Call Quality & Speed:** Configures `TCP BBR`, kernel buffer tuning, and bidirectional `CAKE` smart queueing (`ifb0` + `tc`).
 - **Host & App Isolation:** Hardens kernel sysctl parameters, `SELinux`, `USBGuard`, `AIDE` / `rkhunter` checks, rootless containers, `Distrobox`, and `Wayland` Flatpak overrides.
 
+
 ## Safe Preview
 Always inspect behavior before applying changes on a system:
 
 ```bash
 sudo DRY_RUN=true ./fortress
+```
+
 ## Disclaimer
 ⚠️ This protocol enforces strict kernel, firewall, USB port, and network policies tailored for single-user Fedora workstations. Review the modules and test in a non-production environment or ensure BTRFS snapshots are active before running.
